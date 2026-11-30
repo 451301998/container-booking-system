@@ -50,6 +50,14 @@ svg{flex:none}
 .nav-label{overflow:hidden;text-overflow:ellipsis}
 .nav .count-chip{margin-left:auto;background:#b64646;font-size:10px;min-width:19px;height:19px}
 .profile{position:sticky;bottom:0;display:flex;align-items:center;gap:9px;min-height:56px;padding:7px 9px;border:1px solid #3b4f67;border-radius:9px;background:#1b2d42;color:#dce4ef;box-shadow:inset 0 1px 0 rgba(255,255,255,.04);white-space:nowrap;overflow:hidden}
+.profile-menu{position:relative;margin-top:auto;flex:none;min-width:0}
+.profile-menu .profile{width:100%;margin-top:0;text-align:left}
+.profile-chevron{margin-left:auto;color:#b7c7d9;font-size:16px;line-height:1}
+.profile-popover{position:absolute;left:0;bottom:calc(100% + 8px);width:100%;padding:6px;border:1px solid #526981;border-radius:10px;background:#21354c;box-shadow:0 12px 30px rgba(0,0,0,.25);z-index:75}
+.profile-popover button{display:block;width:100%;min-height:38px;padding:8px 10px;border:0;border-radius:7px;background:transparent;color:#edf3fa;text-align:left;font-size:12px;font-weight:600}
+.profile-popover button:hover,.profile-popover button:focus-visible{background:#334e6b}
+.profile-popover button:last-child{color:#ffcbc7}
+.profile-permission-note{margin:16px 0 0;color:var(--text-secondary);font-size:13px}
 .profile:hover{background:#273b53}
 .profile-avatar{display:grid;place-items:center;flex:none;width:32px;height:32px;border-radius:8px;background:#3b526d;color:#fff;font-weight:650}
 .profile-copy{min-width:0}.profile-copy strong,.profile-copy>span{display:block;overflow:hidden;text-overflow:ellipsis}.profile-copy strong{font-size:11px;font-weight:650}.profile-copy>span{font-size:10px;color:#9fb0c3}
@@ -59,6 +67,8 @@ svg{flex:none}
 .sidebar-collapsed .sidebar-collapse svg{transform:rotate(180deg)}
 .sidebar-collapsed .nav button.nav-item{justify-content:center;padding:8px}
 .sidebar-collapsed .profile{justify-content:center;padding:7px 3px}
+.sidebar-collapsed .profile-chevron{display:none}
+.sidebar-collapsed .profile-popover{position:fixed;left:64px;bottom:12px;width:210px}
 .sidebar-scrim{display:none}
 .main{max-width:none;min-width:0;padding:30px clamp(24px,2.4vw,40px) 52px}
 .topbar{align-items:flex-end;border-bottom:1px solid var(--border-subtle);margin-bottom:24px;padding-bottom:20px;gap:20px;min-height:88px}
@@ -275,3 +285,4 @@ svg{flex:none}
 .sync-conflict-card p{margin:0 0 22px;color:var(--text-secondary);line-height:1.6}
 .sync-conflict-actions{display:flex;flex-wrap:wrap;gap:8px}
 @media(max-width:420px){.sync-conflict-card{padding:20px}.sync-conflict-actions .btn{width:100%}}
+@media(max-width:760px){.sidebar-collapsed .profile-popover{position:absolute;left:0;bottom:calc(100% + 8px);width:100%}}

@@ -37,6 +37,44 @@ test("an edit made during an in-flight save remains queued for the next cloud wr
   assert.equal(statuses.at(-1), "待同步");
 });
 
+test("an in-flight edit is not mistaken for the state already accepted by cloud", async () => {
+  let completeRequest;
+  const local = { containers: [{ id: "A", pieces: 10 }] };
+  const context = {
+    session: { user: { id: "U1" } }, canEditSharedState: () => true,
+    stateDirty: true, syncBlockedByConflict: false, stateWritePromise: null,
+    syncRetryCount: 0, syncTimer: null, lastCloudUpdate: "v1", lastCloudWriteAt: "", lastSyncedState: null,
+    syncTimings: {}, performance: { now: () => 10 }, Blob,
+    sharedState: () => local, api: () => new Promise((resolve) => { completeRequest = resolve; }),
+    syncLabel() {}, nowText: () => "2026-11-30 12:00", persistPendingDraft() {}, clearPendingDraft() {},
+    saveLocal() {}, scheduleCloudSave() {}, ContainerSyncPolicy: { nextDelay: () => null }, prepareSyncConflict() {},
+  };
+  const running = runInNewContext(`${excerpt("async function pushState(", "function saveBusinessData(")}; pushState()`, context);
+  local.containers[0].pieces = 11;
+  context.stateDirty = true;
+  completeRequest({ updatedAt: "v2" });
+  await running;
+  assert.equal(context.lastSyncedState.containers[0].pieces, 10);
+  assert.equal(context.stateDirty, true);
+});
+
+test("an unchanged business snapshot does not issue another full cloud write", async () => {
+  const state = { containers: [{ id: "A", pieces: 10 }] };
+  let requests = 0, cleared = 0;
+  const context = {
+    session: { user: { id: "U1" } }, canEditSharedState: () => true,
+    stateDirty: true, syncBlockedByConflict: false, stateWritePromise: null,
+    lastSyncedState: state, lastSyncedSerialized: JSON.stringify(state), lastCloudUpdate: "v1",
+    syncTimings: {}, performance: { now: () => 10 }, Blob,
+    sharedState: () => state, api: async () => { requests++; },
+    clearPendingDraft: () => { cleared++; }, syncLabel() {},
+  };
+  await runInNewContext(`${excerpt("async function pushState(", "function saveBusinessData(")}; pushState()`, context);
+  assert.equal(requests, 0);
+  assert.equal(cleared, 1);
+  assert.equal(context.stateDirty, false);
+});
+
 test("a failed background read does not leave the status at already synced", async () => {
   const statuses = [];
   const context = {

@@ -1,5 +1,5 @@
 (() => {
-  const STORAGE_KEY="container-booking-production-v1",PENDING_KEY_PREFIX="container-booking-pending-v1-";
+  const LEGACY_STORAGE_KEY="container-booking-production-v1",CACHE_KEY_PREFIX="container-booking-cache-v2-",PENDING_KEY_PREFIX="container-booking-pending-v1-";
   const APP_RELEASE="20261130-external-sync-r1",VERSION_CHECK_INTERVAL=120000;
   function cleanDocumentUrl({home=false}={}){const url=new URL(location.href);url.search="";if(home){url.hash="";if(url.pathname.endsWith("/index.html"))url.pathname=url.pathname.slice(0,-"index.html".length)}return url.toString()}
   function clearDocumentQuery(){if(!location.search)return;const url=new URL(location.href);url.search="";history.replaceState(history.state,"",`${url.pathname}${url.hash}`)}
@@ -13,7 +13,7 @@
   };
   const statusMap={draft:["待预约","neutral"],pending:["待运营审核","wait"],reschedule_pending:["待客服确认","info"],confirmed:["已预约","ok"],arrived:["已到仓","info"],unloading:["卸柜中","wait"],completed:["已完成卸货","ok"],departed:["司机已离场","neutral"],rejected:["已拒绝","bad"],customer_rejected:["客服拒绝改期","bad"],cancelled:["已取消","neutral"]};
   const occupiedStatuses=["reschedule_pending","confirmed","arrived","unloading","completed","departed"],activeStatuses=["pending",...occupiedStatuses];
-  const accountRoles=user=>{const list=Array.isArray(user?.roles)&&user.roles.length?user.roles:[user?.role].filter(Boolean);return list.includes("it")?["it"]:[...new Set(list.filter(role=>["service","ops","warehouse"].includes(role)))]};
+  const accountRoles=user=>AccountPolicy.roles(user);
   const hasRole=role=>accountRoles(session.user).includes("it")||accountRoles(session.user).includes(role);
   const isIT=()=>accountRoles(session.user).includes("it");
   const canOperateWarehouse=()=>hasRole("warehouse");
@@ -37,15 +37,16 @@
     return {version:5,warehouses:[],customers:[],containers:[],slots:[],bookings:[],dailyCaps:{},dailyLimits:{},accounts:[],logs:[]};
   }
   function migrate(raw){const fresh=seed(),d=raw||fresh;d.version=5;d.logs=d.logs||[];d.dailyCaps=d.dailyCaps||{};d.dailyLimits=d.dailyLimits||{};d.accounts=[];d.warehouses=(d.warehouses||[]).map(w=>({active:true,defaultDailyTotal:20,...w}));d.customers=(d.customers||[]).map(c=>({active:true,defaultDailyMax:6,...c}));d.containers=(d.containers||[]).map(c=>({cancelled:false,...c}));d.slots=d.slots||[];d.bookings=d.bookings||[];d.bookings.forEach(b=>b.history=b.history||[]);return d}
-  let data;try{data=migrate(JSON.parse(localStorage.getItem(STORAGE_KEY)))}catch{data=seed()}
+  let data=seed();
   let session={role:null,user:null,token:sessionStorage.getItem("container-session-token")||"",view:null,filters:{warehouse:"all",customer:"all",query:"",statuses:["draft","reschedule_pending"],slotDate:"",adminQuery:"",calendarMonth:plusDays(0).slice(0,7)},pages:{},pageSizes:{},audit:{rows:[],total:0,page:1,pageSize:20,loading:false,filters:{query:"",warehouseId:"",eventType:"",operator:"",from:"",to:""}},statusMenuOpen:false,selectedDate:plusDays(0),superSelected:null};
   session.selectedContainerIds=new Set();session.batchMenuOpen=false;session.batchDraft=null;
   const CLOUD_POLL_INTERVAL=120000;
   let suppressCloudSave=false,syncTimer=null,cloudPollTimer=null,lastCloudUpdate="",stateReadPromise=null,stateWritePromise=null,stateDirty=false,syncRetryCount=0,versionCheckTimer=null,updateCountdownTimer=null,updatePromptVisible=false,deferredUpdateVersion="";
-  let syncStatusText="正在读取云端",lastCloudReadAt="",lastCloudWriteAt="",lastSyncedState=null,syncBlockedByConflict=false,syncConflict=null;
+  let syncStatusText="正在读取云端",lastCloudReadAt="",lastCloudWriteAt="",lastSyncedState=null,lastSyncedSerialized="",syncBlockedByConflict=false,syncConflict=null;
   const syncTimings={localSaveMs:0,serializeMs:0,requestMs:0,refreshMs:0,payloadBytes:0};
   const editedFields=new Set();
   function sharedState(){const {accounts,...state}=data;return state}
+  function cacheKey(){return `${CACHE_KEY_PREFIX}${session.user?.id||session.user?.account||""}`}
   function pendingKey(){return `${PENDING_KEY_PREFIX}${session.user?.id||session.user?.account||""}`}
   let pendingDraftWarningShown=false;
   function persistPendingDraft(){
@@ -56,21 +57,31 @@
   function clearPendingDraft(){if(session.user)localStorage.removeItem(pendingKey())}
   const API_ORIGIN=location.hostname.endsWith(".app.tcloudbase.com")||location.hostname.endsWith(".tcloudbaseapp.com")?"":"https://container-booking-d6doib212e061e-1494951598.ap-shanghai.app.tcloudbase.com";
   async function api(path,options={}){const response=await fetch(`${API_ORIGIN}${path}`,{headers:{"Content-Type":"application/json",...(session.token?{Authorization:`Bearer ${session.token}`}:{}) ,...(options.headers||{})},...options});let payload={};try{payload=await response.json()}catch{}if(!response.ok){const error=new Error(payload.error||"云端服务暂时不可用");error.status=response.status;throw error;}return payload}
-  function saveLocal(){const start=performance.now();localStorage.setItem(STORAGE_KEY,JSON.stringify(data));syncTimings.localSaveMs=Math.round(performance.now()-start)}
+  let localCacheWarningShown=false;
+  function saveLocal(){
+    if(!session.user)return;
+    const start=performance.now();
+    try{localStorage.setItem(cacheKey(),JSON.stringify(sharedState()));localCacheWarningShown=false}
+    catch{if(!localCacheWarningShown){localCacheWarningShown=true;toast("本机缓存空间不足，请等待云端显示已同步后再离开页面","warning")}}
+    syncTimings.localSaveMs=Math.round(performance.now()-start);
+  }
   function syncLabel(text){syncStatusText=text;const el=$("#sync-status");if(el){el.textContent=text;el.dataset.sync=/失败|错误|冲突/.test(text)?"error":/未同步|待同步|同步中|正在/.test(text)?"pending":"ok";el.title=`最近读取：${lastCloudReadAt||"尚未成功"}；最近保存：${lastCloudWriteAt||"尚未提交"}；上次本地保存 ${syncTimings.localSaveMs}ms，序列化 ${syncTimings.serializeMs}ms，云端请求 ${syncTimings.requestMs}ms，刷新 ${syncTimings.refreshMs}ms，提交 ${(syncTimings.payloadBytes/1024).toFixed(1)} KiB`}}
   function scheduleCloudSave(delay=250){if(syncBlockedByConflict)return;clearTimeout(syncTimer);syncTimer=setTimeout(()=>{syncTimer=null;pushState().catch(error=>toast(`云端同步失败：${error.message}`))},delay)}
   async function pushState(){
     if(!session.user||!canEditSharedState()||!stateDirty||syncBlockedByConflict)return;
     if(stateWritePromise)return stateWritePromise;
-    const snapshot=sharedState(),serializeAt=performance.now(),body=JSON.stringify({state:snapshot,expectedUpdatedAt:lastCloudUpdate});
+    const serializeAt=performance.now(),stateJson=JSON.stringify(sharedState());
+    if(lastSyncedState&&stateJson===lastSyncedSerialized){stateDirty=false;clearPendingDraft();syncLabel("已同步");return {updatedAt:lastCloudUpdate,skipped:true}}
+    const body=`{"state":${stateJson},"expectedUpdatedAt":${JSON.stringify(lastCloudUpdate)}}`;
+    const sentState=JSON.parse(stateJson);
     syncTimings.serializeMs=Math.round(performance.now()-serializeAt);syncTimings.payloadBytes=new Blob([body]).size;
     stateDirty=false;syncLabel("正在保存云端");const requestAt=performance.now();
     stateWritePromise=api("/api/state",{method:"PUT",body});
     try{
       const payload=await stateWritePromise;
       syncTimings.requestMs=Math.round(performance.now()-requestAt);lastCloudUpdate=payload.updatedAt||lastCloudUpdate;
-      lastCloudWriteAt=nowText();lastSyncedState=JSON.parse(JSON.stringify(snapshot));syncRetryCount=0;
-      if(stateDirty)persistPendingDraft();else clearPendingDraft();
+      lastCloudWriteAt=nowText();lastSyncedState=sentState;lastSyncedSerialized=stateJson;syncRetryCount=0;
+      if(stateDirty)persistPendingDraft();else{clearPendingDraft();saveLocal()}
       syncLabel(stateDirty?"待同步":"已同步");return payload;
     }catch(error){
       syncTimings.requestMs=Math.round(performance.now()-requestAt);stateDirty=true;syncRetryCount+=1;persistPendingDraft();
@@ -82,7 +93,7 @@
       if(stateDirty&&!syncBlockedByConflict&&!syncTimer&&syncRetryCount===0)scheduleCloudSave();
     }
   }
-  function saveBusinessData(){saveLocal();if(session.user&&canEditSharedState()&&!suppressCloudSave){stateDirty=true;syncRetryCount=0;persistPendingDraft();syncLabel(syncBlockedByConflict?"数据冲突，本地修改未提交":"待同步");scheduleCloudSave()}}
+  function saveBusinessData(){if(session.user&&canEditSharedState()&&!suppressCloudSave){stateDirty=true;syncRetryCount=0;const started=performance.now();persistPendingDraft();syncTimings.localSaveMs=Math.round(performance.now()-started);syncLabel(syncBlockedByConflict?"数据冲突，本地修改未提交":"待同步");scheduleCloudSave()}else saveLocal()}
   const save=saveBusinessData;
   async function flushBusinessData(){clearTimeout(syncTimer);syncTimer=null;if(stateWritePromise)await stateWritePromise;if(syncBlockedByConflict)throw new Error("本地修改与云端冲突，请先处理同步冲突");while(stateDirty&&session.user&&canEditSharedState())await pushState()}
   async function requestState(fresh=false){if(fresh&&stateReadPromise){try{await stateReadPromise}catch{}}if(stateReadPromise)return stateReadPromise;const request=api("/api/state");stateReadPromise=request;try{return await request}finally{if(stateReadPromise===request)stateReadPromise=null}}
@@ -93,7 +104,7 @@
     try{const payload=await requestState(true),accounts=data.accounts||[];suppressCloudSave=true;
       if(payload.user){session.user=payload.user;session.role=payload.user.role}
       data=migrate(payload.state||seed());data.accounts=accounts;lastCloudUpdate=payload.updatedAt||"";
-      lastSyncedState=JSON.parse(JSON.stringify(sharedState()));lastCloudReadAt=nowText();saveLocal();clearPendingDraft();
+      lastSyncedSerialized=JSON.stringify(sharedState());lastSyncedState=JSON.parse(lastSyncedSerialized);lastCloudReadAt=nowText();saveLocal();clearPendingDraft();
       syncTimings.refreshMs=Math.round(performance.now()-started);syncLabel("已同步");return data;
     }catch(error){syncLabel("云端读取失败，数据可能不是最新");throw error}
     finally{suppressCloudSave=false}
@@ -107,7 +118,7 @@
       if(payload.user){session.user=payload.user;session.role=payload.user.role}
       if(payload.updatedAt&&payload.updatedAt!==lastCloudUpdate){const accounts=data.accounts||[];suppressCloudSave=true;
         data=migrate(payload.state||seed());data.accounts=accounts;lastCloudUpdate=payload.updatedAt;
-        lastSyncedState=JSON.parse(JSON.stringify(sharedState()));saveLocal();suppressCloudSave=false;renderShell();render();toast("已同步最新预约数据")}
+        lastSyncedSerialized=JSON.stringify(sharedState());lastSyncedState=JSON.parse(lastSyncedSerialized);saveLocal();suppressCloudSave=false;renderShell();render();toast("已同步最新预约数据")}
       lastCloudReadAt=nowText();syncLabel("已同步");
     }catch{if(!stateDirty&&!stateWritePromise&&!syncBlockedByConflict)syncLabel("云端读取失败，数据可能不是最新")}
     finally{suppressCloudSave=false}
@@ -128,7 +139,7 @@
     layer.querySelector("#sync-conflict-later").onclick=()=>layer.remove();
   }
   function downloadSyncDraft(){const blob=new Blob([JSON.stringify(sharedState())],{type:"application/json"}),link=document.createElement("a");link.href=URL.createObjectURL(blob);link.download=`货柜预约-未同步草稿-${nowText().replace(/[: ]/g,"-")}.json`;link.click();setTimeout(()=>URL.revokeObjectURL(link.href),1000);const discard=$("#sync-conflict-discard");if(discard)discard.disabled=false;toast("本地草稿已下载，请妥善保管")}
-  async function discardSyncConflict(){if(!window.confirm("已下载本地草稿？继续将放弃本机未同步的修改，并读取云端最新数据。"))return;try{const payload=await requestState(true),accounts=data.accounts||[];suppressCloudSave=true;data=migrate(payload.state||seed());data.accounts=accounts;lastCloudUpdate=payload.updatedAt||"";lastSyncedState=JSON.parse(JSON.stringify(sharedState()));stateDirty=false;syncBlockedByConflict=false;syncConflict=null;lastCloudReadAt=nowText();saveLocal();clearPendingDraft();$("#sync-conflict-layer")?.remove();syncLabel("已同步");renderShell();render()}catch(error){syncLabel("云端读取失败，数据可能不是最新");toast(error.message)}finally{suppressCloudSave=false}}
+  async function discardSyncConflict(){if(!window.confirm("已下载本地草稿？继续将放弃本机未同步的修改，并读取云端最新数据。"))return;try{const payload=await requestState(true),accounts=data.accounts||[];suppressCloudSave=true;data=migrate(payload.state||seed());data.accounts=accounts;lastCloudUpdate=payload.updatedAt||"";lastSyncedSerialized=JSON.stringify(sharedState());lastSyncedState=JSON.parse(lastSyncedSerialized);stateDirty=false;syncBlockedByConflict=false;syncConflict=null;lastCloudReadAt=nowText();saveLocal();clearPendingDraft();$("#sync-conflict-layer")?.remove();syncLabel("已同步");renderShell();render()}catch(error){syncLabel("云端读取失败，数据可能不是最新");toast(error.message)}finally{suppressCloudSave=false}}
   async function resolveSyncConflict(){
     const button=$("#sync-conflict-merge");if(button)button.disabled=true;
     try{
@@ -136,7 +147,7 @@
       const comparison=ContainerSyncPolicy.mergeSharedState(lastSyncedState||remote,sharedState(),remote);
       if(comparison.conflicts.length){syncConflict={remote,updatedAt:payload.updatedAt||"",comparison};showSyncConflict();return}
       const accounts=data.accounts||[];suppressCloudSave=true;data=migrate(comparison.state);data.accounts=accounts;
-      lastCloudUpdate=payload.updatedAt||"";lastSyncedState=JSON.parse(JSON.stringify(remote));
+      lastCloudUpdate=payload.updatedAt||"";lastSyncedSerialized=JSON.stringify(remote);lastSyncedState=JSON.parse(lastSyncedSerialized);
       stateDirty=true;syncBlockedByConflict=false;syncConflict=null;saveLocal();persistPendingDraft();suppressCloudSave=false;
       $("#sync-conflict-layer")?.remove();await pushState();renderShell();render();toast("本地修改和云端更新已合并并保存");
     }catch(error){toast(error.message)}
@@ -239,9 +250,10 @@
     try{const payload=await api("/api/auth/login",{method:"POST",body:JSON.stringify({account,password})}),a=payload.user;
       session.token=payload.token||"";sessionStorage.setItem("container-session-token",session.token);session.user=a;session.role=a.role;session.view=defaultViewFor(a);
       let pending=null;try{pending=JSON.parse(localStorage.getItem(pendingKey()))}catch{}
-      if(pending?.state&&pending?.base){data=migrate(pending.state);lastSyncedState=pending.base;lastCloudUpdate=pending.version||"";stateDirty=true;syncBlockedByConflict=true;syncLabel("本机有未同步草稿");try{await prepareSyncConflict()}catch{syncLabel("本机草稿未同步，云端读取失败")}}
+      if(pending?.state&&pending?.base){data=migrate(pending.state);lastSyncedState=pending.base;lastSyncedSerialized=JSON.stringify(pending.base);lastCloudUpdate=pending.version||"";stateDirty=true;syncBlockedByConflict=true;syncLabel("本机有未同步草稿");try{await prepareSyncConflict()}catch{syncLabel("本机草稿未同步，云端读取失败")}}
       else await refreshState();
       if(isIT())await refreshAccounts();else data.accounts=[];
+      try{localStorage.removeItem(LEGACY_STORAGE_KEY)}catch{}
       startCloudPolling();$("#login-screen").classList.add("is-hidden");$("#app").classList.remove("is-hidden");editedFields.clear();renderShell();render();
     }catch(error){session.token="";sessionStorage.removeItem("container-session-token");toast(error.message)}
     finally{if(button){button.disabled=false;button.removeAttribute("aria-busy");button.textContent="登录工作台"}}
@@ -249,7 +261,7 @@
   async function logout(){
     if(stateDirty||stateWritePromise||syncBlockedByConflict){try{await flushBusinessData()}catch(error){toast(`仍有未同步的修改：${error.message}`);if(syncBlockedByConflict)showSyncConflict();return}}
     try{await api("/api/auth/logout",{method:"POST",body:"{}"})}catch{}
-    stopCloudPolling();clearContainerSelection();editedFields.clear();session.role=null;session.user=null;session.token="";sessionStorage.removeItem("container-session-token");data.accounts=[];saveLocal();showLogin();
+    stopCloudPolling();clearContainerSelection();editedFields.clear();try{localStorage.removeItem(cacheKey());localStorage.removeItem(LEGACY_STORAGE_KEY)}catch{}session.role=null;session.user=null;session.token="";sessionStorage.removeItem("container-session-token");data=seed();showLogin();
   }
   function visibleNavItems(){if(isIT())return navItems.it;const seen=new Set(),items=[];accountRoles(session.user).forEach(role=>(navItems[role]||[]).forEach(item=>{if(!seen.has(item[0])){seen.add(item[0]);items.push(item)}}));return items}
   const navIconPaths={
@@ -269,8 +281,30 @@
   function decorateActionIcons(root){const buttons=root.matches?.("button")?[root]:root.querySelectorAll?.("button")||[];for(const button of buttons){if(button.dataset.iconized)continue;const first=button.firstChild,last=button.lastChild,lead=first?.nodeType===Node.TEXT_NODE?first.textContent.match(/^(\s*)([＋⚡‹×])\s*/):null,tail=last?.nodeType===Node.TEXT_NODE?last.textContent.match(/\s*([›])\s*$/):null;if(lead){const icon=document.createElement("span");icon.className="button-icon";icon.setAttribute("aria-hidden","true");icon.innerHTML=uiIcon(({"＋":"plus","⚡":"bolt","‹":"chevronLeft","×":"close"})[lead[2]]);first.textContent=first.textContent.slice(lead[0].length);button.prepend(icon);button.dataset.iconized="true"}else if(tail){const icon=document.createElement("span");icon.className="button-icon";icon.setAttribute("aria-hidden","true");icon.innerHTML=uiIcon("chevronRight");last.textContent=last.textContent.slice(0,-tail[0].length);button.append(icon);button.dataset.iconized="true"}}}
   const navGroups=[{label:"工作台",views:["dashboard","ops-dashboard","it-dashboard"]},{label:"预约与调度",views:["booking","audit","slots","super","warehouse-calendar","warehouse-tasks"]},{label:"基础数据",views:["containers","customers","warehouses","data-admin"]},{label:"系统管理",views:["audit-logs","accounts"]}];
   function navGroupFor(view){return navGroups.find(group=>group.views.includes(view))?.label||"工作台"}
-  function renderShell(){const labels=roleLabels(session.user),items=visibleNavItems();syncLabel(syncStatusText);$("#role-pill").textContent=`当前权限 · ${labels}`;$("#nav").innerHTML=navGroups.map(group=>{const groupItems=items.filter(([view])=>group.views.includes(view));return groupItems.length?`<div class="nav-group"><div class="nav-group-label">${group.label}</div>${groupItems.map(([view,,label])=>`<button class="nav-item ${session.view===view?"active":""}" type="button" title="${esc(label)}" aria-label="${esc(label)}" ${session.view===view?'aria-current="page"':""} onclick="App.go('${view}')"><span class="nav-icon">${navIconMarkup(view)}</span><span class="nav-label">${esc(label)}</span>${view==="audit"&&pendingCount()?`<span class="count-chip">${pendingCount()}</span>`:""}</button>`).join("")}</div>`:""}).join("");$("#profile-button").innerHTML=`<span class="profile-avatar" aria-hidden="true">${esc((session.user?.name||"U").slice(0,1))}</span><span class="profile-copy"><strong>${esc(session.user?.name)} · ${esc(labels)}</strong><span>退出或切换账号</span></span>`;$("#profile-button").setAttribute("aria-label",`${session.user?.name||"账号"}，退出或切换账号`);$("#profile-button").title="退出或切换账号";$("#profile-button").onclick=logout;const crumb=$("#page-breadcrumb");if(crumb)crumb.textContent=navGroupFor(session.view)}
-  async function go(view){if(view!=="containers")clearContainerSelection();session.view=view;$(".sidebar").classList.remove("open");document.body.classList.remove("mobile-nav-open");$("#mobile-menu").setAttribute("aria-expanded","false");if(view==="accounts"&&isIT()){try{await refreshAccounts()}catch(error){toast(error.message)}}renderShell();if(view==="audit-logs"){renderAuditLogs();await loadAuditLogs();return}render()}
+  function renderShell(){
+    const labels=roleLabels(session.user),items=visibleNavItems();syncLabel(syncStatusText);
+    $("#role-pill").textContent=`当前权限 · ${labels}`;
+    $("#nav").innerHTML=navGroups.map(group=>{const groupItems=items.filter(([view])=>group.views.includes(view));return groupItems.length?`<div class="nav-group"><div class="nav-group-label">${group.label}</div>${groupItems.map(([view,,label])=>`<button class="nav-item ${session.view===view?"active":""}" type="button" title="${esc(label)}" aria-label="${esc(label)}" ${session.view===view?'aria-current="page"':""} onclick="App.go('${view}')"><span class="nav-icon">${navIconMarkup(view)}</span><span class="nav-label">${esc(label)}</span>${view==="audit"&&pendingCount()?`<span class="count-chip">${pendingCount()}</span>`:""}</button>`).join("")}</div>`:""}).join("");
+    const button=$("#profile-button");
+    button.innerHTML=`<span class="profile-avatar" aria-hidden="true">${esc((session.user?.name||"U").slice(0,1))}</span><span class="profile-copy"><strong>${esc(session.user?.name||session.user?.account||"账号")}</strong><span>${esc(labels)}</span></span><span class="profile-chevron" aria-hidden="true">⌃</span>`;
+    button.setAttribute("aria-label",`${session.user?.name||"账号"}，打开账号菜单`);
+    button.title="打开账号菜单";button.onclick=toggleProfileMenu;
+    const crumb=$("#page-breadcrumb");if(crumb)crumb.textContent=navGroupFor(session.view);
+  }
+  function toggleProfileMenu(){const popover=$("#profile-popover"),open=popover.classList.toggle("is-hidden");$("#profile-button").setAttribute("aria-expanded",String(!open));if(!open)popover.querySelector("[role=menuitem]")?.focus()}
+  function closeProfileMenu(){const popover=$("#profile-popover");popover.classList.add("is-hidden");$("#profile-button").setAttribute("aria-expanded","false")}
+  function openProfileDetails(){
+    closeProfileMenu();const user=session.user;if(!user)return;
+    const assigned=accountRoles(user).includes("it")?"全部仓库":AccountPolicy.warehouseIds(user).map(id=>warehouse(id)?.name||id).join("、")||"未分配";
+    const body=`<div class="detail-grid"><div class="detail"><span>姓名</span><strong>${esc(user.name||"—")}</strong></div><div class="detail"><span>登录账号</span><strong>${esc(user.account||"—")}</strong></div><div class="detail"><span>角色权限</span><strong>${esc(roleLabels(user))}</strong></div><div class="detail"><span>授权仓库</span><strong>${esc(assigned)}</strong></div><div class="detail"><span>新增仓库</span><strong>${canCreateWarehouse()?"允许":"未开通"}</strong></div></div><p class="profile-permission-note">权限由后台 IT 配置；如需调整，请联系系统管理员。</p>`;
+    openReadOnlyDrawer("我的账号与权限",body);
+  }
+  function openSyncDiagnostics(){
+    closeProfileMenu();
+    const body=`<div class="detail-grid"><div class="detail"><span>当前状态</span><strong>${esc(syncStatusText)}</strong></div><div class="detail"><span>最近读取</span><strong>${esc(lastCloudReadAt||"尚未成功")}</strong></div><div class="detail"><span>最近保存</span><strong>${esc(lastCloudWriteAt||"尚未提交")}</strong></div><div class="detail"><span>上次请求</span><strong>${syncTimings.requestMs} ms</strong></div><div class="detail"><span>提交数据</span><strong>${(syncTimings.payloadBytes/1024).toFixed(1)} KiB</strong></div><div class="detail"><span>序列化 / 本机草稿</span><strong>${syncTimings.serializeMs} / ${syncTimings.localSaveMs} ms</strong></div></div><p class="profile-permission-note">这些数值仅记录当前页面最近一次操作；可用于排查“已同步”出现较慢的问题。</p>`;
+    openReadOnlyDrawer("同步诊断",body);
+  }
+  async function go(view){closeProfileMenu();if(view!=="containers")clearContainerSelection();session.view=view;$(".sidebar").classList.remove("open");document.body.classList.remove("mobile-nav-open");$("#mobile-menu").setAttribute("aria-expanded","false");if(view==="accounts"&&isIT()){try{await refreshAccounts()}catch(error){toast(error.message)}}renderShell();if(view==="audit-logs"){renderAuditLogs();await loadAuditLogs();return}render()}
   const pendingCount=()=>data.bookings.filter(b=>b.status==="pending"&&isContainerVisible(container(b.containerId))).length,activeBookings=()=>data.bookings.filter(b=>activeStatuses.includes(b.status)&&isContainerVisible(container(b.containerId)));
   function render(){if(!session.role){showLogin();return}const views={dashboard:renderDashboard,containers:renderContainers,booking:renderBookingCenter,customers:renderCustomers,warehouses:renderWarehouses,"ops-dashboard":renderOpsDashboard,audit:renderAudit,slots:renderSlots,super:renderSuperView,"warehouse-calendar":renderWarehouseCalendar,"warehouse-tasks":renderWarehouseTasks,"audit-logs":renderAuditLogs,"it-dashboard":renderITDashboard,"data-admin":renderDataAdmin,accounts:renderAccounts};(views[session.view]||views[defaultViewFor(session.user)])()}
 
@@ -479,11 +513,67 @@
   function applyAuditFilters(){session.audit.filters={query:val("#audit-query"),warehouseId:val("#audit-warehouse"),eventType:val("#audit-event-type"),operator:val("#audit-operator"),from:val("#audit-from"),to:val("#audit-to")};if(session.audit.filters.from&&session.audit.filters.to&&session.audit.filters.from>session.audit.filters.to)return fieldError("#audit-to","结束日期不能早于开始日期");session.audit.page=1;loadAuditLogs()}
   function resetAuditFilters(){session.audit.filters={query:"",warehouseId:"",eventType:"",operator:"",from:"",to:""};session.audit.page=1;loadAuditLogs()}
   async function openAuditTimeline(containerNumber){try{const payload=await api(`/api/audit-logs?${auditQueryString({query:"",warehouseId:"",eventType:"",operator:"",from:"",to:"",containerNumber,page:1,pageSize:200})}`),rows=[...(payload.rows||[])].sort((left,right)=>String(left.eventTime).localeCompare(String(right.eventTime)));const body=rows.length?`<div class="timeline-summary"><strong>${esc(containerNumber)}</strong><span>共 ${payload.total||rows.length} 条流水，按时间从早到晚排列</span></div><div class="audit-timeline">${rows.map(row=>`<article class="audit-timeline-item"><time>${esc(displayDateTime(row.eventTime))}</time><div><h3>${esc(row.action)}</h3><p>${esc(row.warehouseName||row.warehouseId||"—")} · ${esc(row.operatorName||"系统")}${row.operatorAccount?`（${esc(row.operatorAccount)}）`:""}</p><p>${esc(row.detail||"")}${row.reason?` · 原因：${esc(row.reason)}`:""}</p>${row.beforeStatus||row.afterStatus?`<span class="badge info">${esc(auditStatusChange(row))}</span>`:""}</div></article>`).join("")}</div>`:'<div class="empty"><strong>暂无可用流水</strong>该货柜可能属于当前账号未授权的仓库。</div>';openReadOnlyDrawer(`${containerNumber} · 全流程时间线`,body)}catch(error){toast(`时间线读取失败：${error.message}`)}}
-  function accountWarehouseSummary(a){if(a.role!=="warehouse")return "—";const ids=a.warehouseIds||[];if(!ids.length)return '<span class="badge bad">未分配</span>';return ids.map(id=>esc(warehouse(id)?.name||id)).join("、")}
-  function renderAccounts(){setHeader("账号管理","云端共享账号：创建后可在其他设备登录",`<button class="btn primary" onclick="App.openAccount()">＋ 新增账号</button>`);$("#view").innerHTML=`<section class="panel"><div class="panel-body"><div class="notice warn"><strong>权限规则</strong>仓库现场处理权限内置在仓库角色中；仓库账号只能查看和处理为其分配的仓库。客服和运营可查看仓库日历，但不能执行现场作业。</div></div><div class="table-wrap"><table class="data-table"><thead><tr><th>账号</th><th>姓名</th><th>岗位</th><th>新增仓库</th><th>仓库权限</th><th>状态</th><th>最近登录（德国时间）</th><th>操作</th></tr></thead><tbody>${data.accounts.map(a=>`<tr><td><b>${esc(a.account)}</b></td><td>${esc(a.name)}</td><td>${esc(roles[a.role]?.label)}</td><td>${a.role==="it"||a.canCreateWarehouse?'<span class="badge ok">允许</span>':'<span class="badge neutral">未开通</span>'}</td><td>${accountWarehouseSummary(a)}</td><td>${a.active?'<span class="badge ok">启用</span>':'<span class="badge neutral">停用</span>'}</td><td>${esc(displayDateTime(a.lastLogin))}</td><td><div class="row-actions"><button class="btn small" onclick="App.openAccount('${a.id}')">编辑 / 权限</button><button class="btn small ${a.active?"danger":""}" onclick="App.toggleAccount('${a.id}')">${a.active?"停用":"启用"}</button></div></td></tr>`).join("")}</tbody></table></div></section><section class="panel" style="margin-top:18px"><div class="panel-head"><h2>账号操作日志</h2></div>${logsTable(data.logs.filter(l=>/账号|登录|密码|权限/.test(l.action)).slice(0,20))}</section>`}
-  function openAccount(id=""){const a=data.accounts.find(x=>x.id===id)||{},selected=new Set(a.warehouseIds||[]),warehouseChoices=data.warehouses.map(w=>`<label class="permission-option"><input type="checkbox" name="account-warehouse" value="${esc(w.id)}" ${selected.has(w.id)?"checked":""}><span><strong>${esc(w.name)}</strong><small>${esc(w.id)} · ${w.active?"启用":"已停用"}</small></span></label>`).join("")||'<div class="empty"><strong>尚无仓库</strong>请先在仓库管理中创建仓库。</div>';const body=`<div class="form-grid"><div class="field"><label>登录账号 *</label><input id="account-name" class="input" value="${esc(a.account||"")}" ${id?"disabled":""}></div><div class="field"><label>姓名 *</label><input id="account-user" class="input" value="${esc(a.name||"")}"></div><div class="field"><label>岗位 *</label><select id="account-role" class="select" onchange="App.accountRoleChanged()">${options(Object.entries(roles).map(([value,r])=>({value,label:r.label})),a.role||"service")}</select></div><div class="field"><label>${id?"新密码（留空则不修改）":"初始密码 *"}</label><input id="account-password" class="input" type="password" autocomplete="new-password" placeholder="至少 6 位"></div><div class="field wide"><label class="permission-switch"><input id="account-can-create-warehouse" type="checkbox" ${a.role==="it"||a.canCreateWarehouse?"checked":""}><span><strong>允许新增仓库</strong><small>开通后，该账号可在仓库管理中创建新仓库。</small></span></label></div><div class="field wide" id="account-warehouse-permissions"><label>仓库查看和处理范围</label><div class="permission-grid">${warehouseChoices}</div><span class="field-hint">仅仓库角色生效；已分配仓库可查看并执行到仓、卸柜、完成卸货和司机离场操作。</span></div></div>`;openModal(id?"编辑账号与权限":"新增账号",body,`<button class="btn" onclick="App.closeModal()">取消</button><button class="btn primary" onclick="App.saveAccount('${id}')">保存账号</button>`,true);accountRoleChanged()}
-  function accountRoleChanged(){const role=val("#account-role"),warehouseBox=$("#account-warehouse-permissions"),createToggle=$("#account-can-create-warehouse");if(warehouseBox)warehouseBox.classList.toggle("permission-disabled",role!=="warehouse");$$('input[name="account-warehouse"]').forEach(input=>input.disabled=role!=="warehouse");if(createToggle){createToggle.disabled=role==="it";if(role==="it")createToggle.checked=true}}
-  async function saveAccount(id=""){const account=val("#account-name"),name=val("#account-user"),role=val("#account-role"),password=val("#account-password"),canCreateWarehouse=$("#account-can-create-warehouse")?.checked===true,warehouseIds=role==="warehouse"?$$('input[name="account-warehouse"]:checked').map(input=>input.value):[];if(!account)return fieldError("#account-name","请填写登录账号");if(!/^[A-Za-z0-9._-]{3,50}$/.test(account))return fieldError("#account-name","账号限 3 至 50 位英文、数字、点、下划线或短横线");if(!name)return fieldError("#account-user","请填写姓名");if(role==="warehouse"&&!warehouseIds.length)return fieldError("#account-warehouse-permissions","仓库角色必须至少分配一个仓库");if(!id&&data.accounts.some(a=>a.account.toLowerCase()===account.toLowerCase()))return fieldError("#account-name","登录账号已存在");if(!id&&password.length<6)return fieldError("#account-password","初始密码至少 6 位");if(id&&password&&password.length<6)return fieldError("#account-password","新密码至少 6 位");try{await api(id?`/api/accounts/${encodeURIComponent(id)}`:"/api/accounts",{method:id?"PATCH":"POST",body:JSON.stringify({account,name,role,canCreateWarehouse,warehouseIds,...(password?{password}:{})})});await refreshAccounts();log(id?(password?"编辑账号、权限并重置密码":"编辑账号权限"):"新增账号",account);closeModal();toast("账号和仓库权限已保存，未修改的密码保持不变");render()}catch(error){toast(error.message)}}
+  function accountWarehouseSummary(a){
+    if(accountRoles(a).includes("it"))return "全部仓库";
+    const ids=AccountPolicy.warehouseIds(a);
+    if(!ids.length)return '<span class="badge bad">未分配</span>';
+    return ids.map(id=>esc(warehouse(id)?.name||id)).join("、");
+  }
+  function renderAccounts(){
+    setHeader("账号管理","云端共享账号：角色与仓库范围分别配置",`<button class="btn primary" onclick="App.openAccount()">＋ 新增账号</button>`);
+    $("#view").innerHTML=`<section class="panel"><div class="panel-body"><div class="notice warn"><strong>权限规则</strong>一个非 IT 账号可拥有多个角色和多个仓库；角色决定可执行的操作，仓库决定可访问的数据。后台 IT 单独选择并可访问全部仓库。</div></div><div class="table-wrap"><table class="data-table"><thead><tr><th>账号</th><th>姓名</th><th>角色</th><th>新增仓库</th><th>仓库权限</th><th>状态</th><th>最近登录（德国时间）</th><th>操作</th></tr></thead><tbody>${data.accounts.map(a=>`<tr><td><b>${esc(a.account)}</b></td><td>${esc(a.name)}</td><td>${esc(roleLabels(a))}</td><td>${accountRoles(a).includes("it")||a.canCreateWarehouse?'<span class="badge ok">允许</span>':'<span class="badge neutral">未开通</span>'}</td><td>${accountWarehouseSummary(a)}</td><td>${a.active?'<span class="badge ok">启用</span>':'<span class="badge neutral">停用</span>'}</td><td>${esc(displayDateTime(a.lastLogin))}</td><td><div class="row-actions"><button class="btn small" onclick="App.openAccount('${a.id}')">编辑 / 权限</button><button class="btn small ${a.active?"danger":""}" onclick="App.toggleAccount('${a.id}')">${a.active?"停用":"启用"}</button></div></td></tr>`).join("")}</tbody></table></div></section><section class="panel" style="margin-top:18px"><div class="panel-head"><h2>账号操作日志</h2></div>${logsTable(data.logs.filter(l=>/账号|登录|密码|权限/.test(l.action)).slice(0,20))}</section>`;
+  }
+  function openAccount(id=""){
+    const a=data.accounts.find(x=>x.id===id)||{},selectedWarehouses=new Set(AccountPolicy.warehouseIds(a));
+    const selectedRoles=new Set(id?accountRoles(a):["service"]);
+    const roleChoices=Object.entries(roles).map(([role,meta])=>`<label class="permission-option"><input type="checkbox" name="account-role" value="${role}" ${selectedRoles.has(role)?"checked":""} onchange="App.accountRoleChanged(this.value)"><span><strong>${esc(meta.label)}</strong></span></label>`).join("");
+    const warehouseChoices=data.warehouses.map(w=>`<label class="permission-option"><input type="checkbox" name="account-warehouse" value="${esc(w.id)}" ${selectedWarehouses.has(w.id)?"checked":""}><span><strong>${esc(w.name)}</strong><small>${esc(w.id)} · ${w.active?"启用":"已停用"}</small></span></label>`).join("")||'<div class="empty"><strong>尚无仓库</strong>请先在仓库管理中创建仓库。</div>';
+    const body=`<div class="form-grid"><div class="field"><label>登录账号 *</label><input id="account-name" class="input" value="${esc(a.account||"")}" ${id?"disabled":""}></div><div class="field"><label>姓名 *</label><input id="account-user" class="input" value="${esc(a.name||"")}"></div><div class="field wide" id="account-role-permissions" tabindex="-1"><label>角色权限 *（可多选）</label><div class="permission-grid">${roleChoices}</div><span class="field-hint">后台 IT 需单独选择，不能与其他角色组合。</span></div><div class="field wide" id="account-warehouse-permissions" tabindex="-1"><label>仓库权限 *（可多选）</label><div class="permission-grid">${warehouseChoices}</div><span class="field-hint">所有非 IT 账号都必须选择至少一个仓库；所选角色的操作只在授权仓库内生效。</span></div><div class="field wide"><label class="permission-switch"><input id="account-can-create-warehouse" type="checkbox" ${selectedRoles.has("it")||a.canCreateWarehouse?"checked":""}><span><strong>允许新增仓库</strong><small>开通后，该账号可在仓库管理中创建新仓库。</small></span></label></div><div class="field wide"><label>${id?"新密码（留空则不修改）":"初始密码 *"}</label><input id="account-password" class="input" type="password" autocomplete="new-password" placeholder="至少 6 位"></div></div>`;
+    openModal(id?"编辑账号与权限":"新增账号",body,`<button class="btn" onclick="App.closeModal()">取消</button><button class="btn primary" onclick="App.saveAccount('${id}')">保存账号</button>`,true);
+    accountRoleChanged();
+  }
+  function accountRoleChanged(changed=""){
+    const inputs=$$('input[name="account-role"]'),it=inputs.find(input=>input.value==="it");
+    if(it?.checked&&changed==="it")inputs.forEach(input=>{if(input!==it)input.checked=false});
+    else if(changed&&changed!=="it"&&it)it.checked=false;
+    const selected=inputs.filter(input=>input.checked).map(input=>input.value),isAdmin=selected.includes("it");
+    const warehouseBox=$("#account-warehouse-permissions"),createToggle=$("#account-can-create-warehouse");
+    if(warehouseBox)warehouseBox.classList.toggle("permission-disabled",isAdmin);
+    $$('input[name="account-warehouse"]').forEach(input=>input.disabled=isAdmin);
+    if(createToggle){
+      createToggle.disabled=isAdmin;
+      if(isAdmin){createToggle.checked=true;createToggle.dataset.autoIt="true"}
+      else if(createToggle.dataset.autoIt==="true"){createToggle.checked=false;delete createToggle.dataset.autoIt}
+    }
+  }
+  async function saveAccount(id=""){
+    const account=val("#account-name"),name=val("#account-user"),password=val("#account-password");
+    const selectedRoles=$$('input[name="account-role"]:checked').map(input=>input.value);
+    const warehouseIds=selectedRoles.includes("it")?[]:$$('input[name="account-warehouse"]:checked').map(input=>input.value);
+    const invalid=AccountPolicy.validate(selectedRoles,warehouseIds);
+    if(!account)return fieldError("#account-name","请填写登录账号");
+    if(!/^[A-Za-z0-9._-]{3,50}$/.test(account))return fieldError("#account-name","账号限 3 至 50 位英文、数字、点、下划线或短横线");
+    if(!name)return fieldError("#account-user","请填写姓名");
+    if(invalid)return fieldError(invalid.includes("仓库")?"#account-warehouse-permissions":"#account-role-permissions",invalid);
+    if(!id&&data.accounts.some(a=>a.account.toLowerCase()===account.toLowerCase()))return fieldError("#account-name","登录账号已存在");
+    if(!id&&password.length<6)return fieldError("#account-password","初始密码至少 6 位");
+    if(id&&password&&password.length<6)return fieldError("#account-password","新密码至少 6 位");
+    const body=AccountPolicy.payload({account,name,selectedRoles,selectedWarehouses:warehouseIds,canCreateWarehouse:$("#account-can-create-warehouse")?.checked===true,password});
+    const button=$(".modal-foot .btn.primary");if(button)button.disabled=true;
+    try{
+      await flushBusinessData();
+      await api(id?`/api/accounts/${encodeURIComponent(id)}`:"/api/accounts",{method:id?"PATCH":"POST",body:JSON.stringify(body)});
+      if(id===session.user?.id){
+        try{localStorage.removeItem(cacheKey())}catch{}
+        data=seed();
+        const me=await api("/api/auth/me");session.user=me.user;session.role=me.user.role;session.view=defaultViewFor(me.user);
+        await refreshState();
+      }
+      if(isIT())await refreshAccounts();else data.accounts=[];
+      log(id?(password?"编辑账号、权限并重置密码":"编辑账号权限"):"新增账号",account);
+      closeModal();toast("账号和仓库权限已保存，未修改的密码保持不变");renderShell();render();
+    }catch(error){toast(error.message);if(button)button.disabled=false}
+  }
   async function toggleAccount(id){const a=data.accounts.find(x=>x.id===id),targetActive=!a.active;if(a.id===session.user.id&&a.active){toast("不能停用当前登录账号");return}if(a.role==="it"&&a.active&&data.accounts.filter(x=>x.role==="it"&&x.active).length<=1){toast("系统必须至少保留一个启用的后台 IT 账号");return}try{await api(`/api/accounts/${encodeURIComponent(id)}`,{method:"PATCH",body:JSON.stringify({active:targetActive})});await refreshAccounts();log(targetActive?"启用账号":"停用账号",a.account);toast(targetActive?"账号已启用":"账号已停用");render()}catch(error){toast(error.message)}}
 
   function openAddContainer(){const body=`<div class="form-grid"><div class="field"><label>客户代码 *</label><select id="c-customer" class="select">${options(data.customers.filter(x=>x.active).map(x=>({value:x.code,label:`${x.code} · ${x.name}`})))}</select></div><div class="field"><label>仓库 *</label><select id="c-warehouse" class="select">${options(data.warehouses.filter(x=>x.active).map(x=>({value:x.id,label:x.name})))}</select></div><div class="field"><label>柜号 *</label><input id="c-number" class="input" placeholder="例如 MSCU-728194"></div><div class="field"><label>货柜尺寸 *</label><select id="c-size" class="select"><option value="20">20 尺</option><option value="40">40 尺</option><option value="45">45 尺</option></select></div><div class="field wide"><label>参考号 *</label><input id="c-ref" class="input" placeholder="客户参考号"></div><div class="field"><label>SKU 数量 *</label><input id="c-sku" class="input" type="number" min="1"></div><div class="field"><label>件数 *</label><input id="c-pieces" class="input" type="number" min="1"></div></div>`;openModal("新增货柜",body,`<button class="btn" onclick="App.closeModal()">取消</button><button id="container-submit" class="btn primary" onclick="App.addContainer()">保存货柜</button>`)}
@@ -587,6 +677,12 @@
   window.App={login,togglePassword,logout,go,setFilter,setListPage,setListPageSize,selectContainer,selectContainerPage,clearContainerSelection,toggleBatchMenu,openBatchAction,submitBatchAction,statusMenuToggled,toggleStatus,closeModal,closeDrawer,applyAuditFilters,resetAuditFilters,openAuditTimeline,openAddContainer,addContainer,openEditContainer,saveContainerQuantity,openMoveContainer,moveContainerWarehouse,cancelContainer,openBooking,changeBookingMonth,updateBookingQuantity,chooseBookingDate,chooseBookingSlot,submitBooking,openBatchBooking,downloadBookingTemplate,importBookings,openDetail,openImport,downloadTemplate,importContainersXlsx,openReview,approveBooking,rejectBooking,openReschedule,submitReschedule,acceptReschedule,rejectReschedule,cancelBooking,openAddSlot,renderSlotModal,updateSlotRow,addSlotRow,removeSlotRow,toggleSlotDate,changeSlotMonth,removeSlotDate,addSlots,openSlotDay,openSlotQuantity,saveSlotQuantity,toggleSlotActive,openSuperBooking,openSuperList,toggleSuperList,searchSuper,selectSuper,clearSuper,createSuperBooking,openArrival,markArrived,openUnloadStart,markUnloadStarted,openComplete,markCompleted,openDriverDeparture,markDriverDeparted,openWorkflowAction,submitWorkflowAction,openCancelArrival,cancelArrival,renderDataAdmin,filterAdminData,openAdminAudit,openAdminDataEditor,adminStatusChanged,saveAdminData,setCalendarMonth,changeCalendarMonth,resetCalendarMonth,openDay,exportDay,exportMonth,exportTasks,openCustomer,saveCustomer,toggleCustomer,openWarehouse,saveWarehouse,toggleWarehouse,openAccount,accountRoleChanged,saveAccount,toggleAccount};
   $("#modal").addEventListener("keydown",trapDialogTab);$("#drawer").addEventListener("keydown",trapDialogTab);
   $("#sync-retry").addEventListener("click",retryCloudSync);
+  $("#profile-details").addEventListener("click",openProfileDetails);
+  $("#profile-sync").addEventListener("click",openSyncDiagnostics);
+  $("#profile-logout").addEventListener("click",()=>{closeProfileMenu();logout()});
+  $("#profile-popover").addEventListener("keydown",event=>{if(!["ArrowDown","ArrowUp","Home","End"].includes(event.key))return;event.preventDefault();const items=[$("#profile-details"),$("#profile-sync"),$("#profile-logout")],current=items.indexOf(document.activeElement);const next=event.key==="Home"?0:event.key==="End"?items.length-1:event.key==="ArrowDown"?(current+1)%items.length:(current-1+items.length)%items.length;items[next]?.focus()});
+  document.addEventListener("click",event=>{if(!event.target.closest?.("#profile-menu"))closeProfileMenu()});
+  document.addEventListener("keydown",event=>{if(event.key==="Escape"&&!$("#profile-popover").classList.contains("is-hidden")){closeProfileMenu();$("#profile-button").focus()}});
   for(const eventName of ["input","change"])document.addEventListener(eventName,event=>{const field=event.target;if(field?.matches?.("input,textarea,select")&&field.closest("#view,#modal,#drawer,#login-screen"))editedFields.add(field)});
   $("#mobile-menu").addEventListener("click",()=>{const open=$(".sidebar").classList.toggle("open");$("#mobile-menu").setAttribute("aria-expanded",String(open));document.body.classList.toggle("mobile-nav-open",open)});$("#sidebar-scrim").addEventListener("click",()=>{$(".sidebar").classList.remove("open");document.body.classList.remove("mobile-nav-open");$("#mobile-menu").setAttribute("aria-expanded","false")});$("#sidebar-collapse").addEventListener("click",()=>{const collapsed=$("#app").classList.toggle("sidebar-collapsed");$("#sidebar-collapse").setAttribute("aria-label",collapsed?"展开导航":"折叠导航");$("#sidebar-collapse").title=collapsed?"展开导航":"折叠导航"});$("#modal").addEventListener("click",e=>{if(e.target.id==="modal")closeModal()});$("#drawer").addEventListener("click",e=>{if(e.target.id==="drawer")closeDrawer()});document.addEventListener("click",e=>{if(!e.target.closest?.(".search-wrap")){const box=$("#super-results"),input=$("#super-search");box?.classList.remove("open");input?.setAttribute("aria-expanded","false")}});document.addEventListener("keydown",e=>{if(e.key==="Escape"){closeModal();closeDrawer();$(".sidebar").classList.remove("open");document.body.classList.remove("mobile-nav-open");$("#mobile-menu").setAttribute("aria-expanded","false")}});document.addEventListener("visibilitychange",handleVisibilityChange);const iconObserver=new MutationObserver(changes=>{for(const change of changes)for(const node of change.addedNodes)if(node.nodeType===Node.ELEMENT_NODE)decorateActionIcons(node)});iconObserver.observe(document.body,{childList:true,subtree:true});showLogin();decorateActionIcons(document);registerWebMCP();startVersionChecks();
 })();

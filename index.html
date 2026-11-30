@@ -17,7 +17,7 @@
       <div class="sidebar-brand-row"><div class="brand"><span class="brand-mark" aria-hidden="true"><svg viewBox="0 0 32 32" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><rect x="3.5" y="7.5" width="25" height="17" rx="2"/><path d="M8 10.5v11m5-11v11m6-11v11m5-11v11M7 27h18"/></svg></span><span class="brand-copy"><strong class="brand-name">货柜预约调度台</strong><small class="brand-subtitle">LOGISTICS CONTROL PLATFORM</small></span></div><button class="sidebar-collapse icon-btn" id="sidebar-collapse" type="button" aria-label="折叠导航" title="折叠导航"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m15 18-6-6 6-6"/></svg></button></div>
       <div class="role-pill" id="role-pill"></div>
       <nav id="nav" class="nav" aria-label="主导航"></nav>
-      <button class="profile" id="profile-button" type="button"></button>
+      <div class="profile-menu" id="profile-menu"><button class="profile" id="profile-button" type="button" aria-haspopup="menu" aria-expanded="false"></button><div class="profile-popover is-hidden" id="profile-popover" role="menu" aria-label="账号菜单"><button type="button" role="menuitem" id="profile-details">我的账号与权限</button><button type="button" role="menuitem" id="profile-sync">同步诊断</button><button type="button" role="menuitem" id="profile-logout">退出登录</button></div></div>
     </aside>
     <main class="main">
       <header class="topbar">
@@ -31,6 +31,7 @@
   <div id="drawer" class="drawer-layer is-hidden" role="presentation"></div>
   <div id="toast" class="toast" role="status" aria-live="polite"></div>
   <script src="vendor/xlsx.full.min.js?v=0.18.5"></script>
+  <script src="account-policy.js?v=20261130-external-sync-r1"></script>
   <script src="sync-policy.js?v=20261130-external-sync-r1"></script>
   <script src="app-v2.js?v=20261130-external-sync-r1"></script>
 </body>
