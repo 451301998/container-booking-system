@@ -1,5 +1,5 @@
 (() => {
-  const STORAGE_KEY="container-booking-production-v1";
+  const STORAGE_KEY="container-booking-production-v1",PENDING_KEY_PREFIX="container-booking-pending-v1-";
   const APP_RELEASE="20261126-external-signature-r1",VERSION_CHECK_INTERVAL=120000;
   function cleanDocumentUrl({home=false}={}){const url=new URL(location.href);url.search="";if(home){url.hash="";if(url.pathname.endsWith("/index.html"))url.pathname=url.pathname.slice(0,-"index.html".length)}return url.toString()}
   function clearDocumentQuery(){if(!location.search)return;const url=new URL(location.href);url.search="";history.replaceState(history.state,"",`${url.pathname}${url.hash}`)}
@@ -41,26 +41,125 @@
   let session={role:null,user:null,token:sessionStorage.getItem("container-session-token")||"",view:null,filters:{warehouse:"all",customer:"all",query:"",statuses:["draft","reschedule_pending"],slotDate:"",adminQuery:"",calendarMonth:plusDays(0).slice(0,7)},pages:{},pageSizes:{},audit:{rows:[],total:0,page:1,pageSize:20,loading:false,filters:{query:"",warehouseId:"",eventType:"",operator:"",from:"",to:""}},statusMenuOpen:false,selectedDate:plusDays(0),superSelected:null};
   session.selectedContainerIds=new Set();session.batchMenuOpen=false;session.batchDraft=null;
   const CLOUD_POLL_INTERVAL=120000;
-  let suppressCloudSave=false,syncTimer=null,cloudPollTimer=null,lastCloudUpdate="",stateReadPromise=null,stateWritePromise=null,stateDirty=false,syncRetryCount=0,versionCheckTimer=null,updateCountdownTimer=null,updatePromptVisible=false;
+  let suppressCloudSave=false,syncTimer=null,cloudPollTimer=null,lastCloudUpdate="",stateReadPromise=null,stateWritePromise=null,stateDirty=false,syncRetryCount=0,versionCheckTimer=null,updateCountdownTimer=null,updatePromptVisible=false,deferredUpdateVersion="";
+  let syncStatusText="正在读取云端",lastCloudReadAt="",lastCloudWriteAt="",lastSyncedState=null,syncBlockedByConflict=false,syncConflict=null;
+  const syncTimings={localSaveMs:0,serializeMs:0,requestMs:0,refreshMs:0,payloadBytes:0};
+  const editedFields=new Set();
   function sharedState(){const {accounts,...state}=data;return state}
+  function pendingKey(){return `${PENDING_KEY_PREFIX}${session.user?.id||session.user?.account||""}`}
+  function persistPendingDraft(){if(session.user)localStorage.setItem(pendingKey(),JSON.stringify({state:sharedState(),base:lastSyncedState,version:lastCloudUpdate}))}
+  function clearPendingDraft(){if(session.user)localStorage.removeItem(pendingKey())}
   const API_ORIGIN=location.hostname.endsWith(".app.tcloudbase.com")||location.hostname.endsWith(".tcloudbaseapp.com")?"":"https://container-booking-d6doib212e061e-1494951598.ap-shanghai.app.tcloudbase.com";
   async function api(path,options={}){const response=await fetch(`${API_ORIGIN}${path}`,{headers:{"Content-Type":"application/json",...(session.token?{Authorization:`Bearer ${session.token}`}:{}) ,...(options.headers||{})},...options});let payload={};try{payload=await response.json()}catch{}if(!response.ok){const error=new Error(payload.error||"云端服务暂时不可用");error.status=response.status;throw error;}return payload}
-  function saveLocal(){localStorage.setItem(STORAGE_KEY,JSON.stringify(data))}
-  function syncLabel(text){const el=$("#sync-status");if(el){el.textContent=text;el.dataset.sync=/失败|错误/.test(text)?"error":/未同步|待同步|同步中/.test(text)?"pending":"ok"}}
-  function scheduleCloudSave(delay=250){clearTimeout(syncTimer);syncTimer=setTimeout(()=>{syncTimer=null;pushState().catch(error=>toast(`云端同步失败：${error.message}`))},delay)}
-  async function pushState(){if(!session.user||!canEditSharedState()||!stateDirty)return;if(stateWritePromise)return stateWritePromise;const body=JSON.stringify({state:sharedState(),expectedUpdatedAt:lastCloudUpdate});stateDirty=false;syncLabel("同步中");stateWritePromise=api("/api/state",{method:"PUT",body}).then(payload=>{lastCloudUpdate=payload.updatedAt||lastCloudUpdate;syncRetryCount=0;syncLabel("已同步");return payload}).catch(error=>{stateDirty=true;syncRetryCount+=1;syncLabel(error.status===409?"数据冲突，请刷新后重试":"未同步到云端");const delay=ContainerSyncPolicy.nextDelay(syncRetryCount,error.status);if(delay!==null)scheduleCloudSave(delay);throw error}).finally(()=>{stateWritePromise=null});return stateWritePromise}
-  function saveBusinessData(){saveLocal();if(session.user&&canEditSharedState()&&!suppressCloudSave){stateDirty=true;syncRetryCount=0;syncLabel("待同步");scheduleCloudSave()}}
+  function saveLocal(){const start=performance.now();localStorage.setItem(STORAGE_KEY,JSON.stringify(data));syncTimings.localSaveMs=Math.round(performance.now()-start)}
+  function syncLabel(text){syncStatusText=text;const el=$("#sync-status");if(el){el.textContent=text;el.dataset.sync=/失败|错误|冲突/.test(text)?"error":/未同步|待同步|同步中|正在/.test(text)?"pending":"ok";el.title=`最近读取：${lastCloudReadAt||"尚未成功"}；最近保存：${lastCloudWriteAt||"尚未提交"}；上次本地保存 ${syncTimings.localSaveMs}ms，序列化 ${syncTimings.serializeMs}ms，云端请求 ${syncTimings.requestMs}ms，刷新 ${syncTimings.refreshMs}ms，提交 ${(syncTimings.payloadBytes/1024).toFixed(1)} KiB`}}
+  function scheduleCloudSave(delay=250){if(syncBlockedByConflict)return;clearTimeout(syncTimer);syncTimer=setTimeout(()=>{syncTimer=null;pushState().catch(error=>toast(`云端同步失败：${error.message}`))},delay)}
+  async function pushState(){
+    if(!session.user||!canEditSharedState()||!stateDirty||syncBlockedByConflict)return;
+    if(stateWritePromise)return stateWritePromise;
+    const snapshot=sharedState(),serializeAt=performance.now(),body=JSON.stringify({state:snapshot,expectedUpdatedAt:lastCloudUpdate});
+    syncTimings.serializeMs=Math.round(performance.now()-serializeAt);syncTimings.payloadBytes=new Blob([body]).size;
+    stateDirty=false;syncLabel("正在保存云端");const requestAt=performance.now();
+    stateWritePromise=api("/api/state",{method:"PUT",body});
+    try{
+      const payload=await stateWritePromise;
+      syncTimings.requestMs=Math.round(performance.now()-requestAt);lastCloudUpdate=payload.updatedAt||lastCloudUpdate;
+      lastCloudWriteAt=nowText();lastSyncedState=JSON.parse(JSON.stringify(snapshot));syncRetryCount=0;
+      if(stateDirty)persistPendingDraft();else clearPendingDraft();
+      syncLabel(stateDirty?"待同步":"已同步");return payload;
+    }catch(error){
+      syncTimings.requestMs=Math.round(performance.now()-requestAt);stateDirty=true;syncRetryCount+=1;persistPendingDraft();
+      if(error.status===409){syncBlockedByConflict=true;syncLabel("数据冲突，本地修改未提交");try{await prepareSyncConflict()}catch{syncLabel("数据冲突，云端读取失败")}}
+      else{syncLabel("保存失败，未同步到云端");const delay=ContainerSyncPolicy.nextDelay(syncRetryCount,error.status);if(delay!==null)scheduleCloudSave(delay)}
+      throw error;
+    }finally{
+      stateWritePromise=null;
+      if(stateDirty&&!syncBlockedByConflict&&!syncTimer&&syncRetryCount===0)scheduleCloudSave();
+    }
+  }
+  function saveBusinessData(){saveLocal();if(session.user&&canEditSharedState()&&!suppressCloudSave){stateDirty=true;syncRetryCount=0;persistPendingDraft();syncLabel(syncBlockedByConflict?"数据冲突，本地修改未提交":"待同步");scheduleCloudSave()}}
   const save=saveBusinessData;
-  async function flushBusinessData(){clearTimeout(syncTimer);syncTimer=null;if(stateWritePromise)await stateWritePromise;while(stateDirty&&session.user&&canEditSharedState())await pushState()}
+  async function flushBusinessData(){clearTimeout(syncTimer);syncTimer=null;if(stateWritePromise)await stateWritePromise;if(syncBlockedByConflict)throw new Error("本地修改与云端冲突，请先处理同步冲突");while(stateDirty&&session.user&&canEditSharedState())await pushState()}
   async function requestState(fresh=false){if(fresh&&stateReadPromise){try{await stateReadPromise}catch{}}if(stateReadPromise)return stateReadPromise;const request=api("/api/state");stateReadPromise=request;try{return await request}finally{if(stateReadPromise===request)stateReadPromise=null}}
-  async function refreshState(){if(syncTimer||stateDirty||stateWritePromise)await flushBusinessData();const payload=await requestState(true),accounts=data.accounts||[];suppressCloudSave=true;if(payload.user){session.user=payload.user;session.role=payload.user.role}data=migrate(payload.state||seed());data.accounts=accounts;lastCloudUpdate=payload.updatedAt||"";saveLocal();suppressCloudSave=false;return data}
-  async function pollCloudState(){if(document.hidden||!session.user||syncTimer||stateDirty||stateWritePromise)return;try{const version=await api("/api/state/version");if(!ContainerSyncPolicy.changed(version.updatedAt,lastCloudUpdate))return;const payload=await requestState();if(syncTimer||stateDirty||stateWritePromise)return;if(payload.user){session.user=payload.user;session.role=payload.user.role}if(payload.updatedAt&&payload.updatedAt!==lastCloudUpdate){const accounts=data.accounts||[];suppressCloudSave=true;data=migrate(payload.state||seed());data.accounts=accounts;lastCloudUpdate=payload.updatedAt;saveLocal();suppressCloudSave=false;renderShell();render();toast("已同步最新预约数据")}}catch{}}
+  async function refreshState(){
+    if(syncBlockedByConflict)throw new Error("本地修改与云端冲突，请先处理同步冲突");
+    if(syncTimer||stateDirty||stateWritePromise)await flushBusinessData();
+    syncLabel("正在读取云端");const started=performance.now();
+    try{const payload=await requestState(true),accounts=data.accounts||[];suppressCloudSave=true;
+      if(payload.user){session.user=payload.user;session.role=payload.user.role}
+      data=migrate(payload.state||seed());data.accounts=accounts;lastCloudUpdate=payload.updatedAt||"";
+      lastSyncedState=JSON.parse(JSON.stringify(sharedState()));lastCloudReadAt=nowText();saveLocal();clearPendingDraft();
+      syncTimings.refreshMs=Math.round(performance.now()-started);syncLabel("已同步");return data;
+    }catch(error){syncLabel("云端读取失败，数据可能不是最新");throw error}
+    finally{suppressCloudSave=false}
+  }
+  async function pollCloudState(){
+    if(document.hidden||!session.user||syncTimer||stateDirty||stateWritePromise||syncBlockedByConflict)return;
+    if(hasUnsavedFormFields()){syncLabel("编辑中，暂停云端检查");return}
+    try{syncLabel("正在检查云端");const version=await api("/api/state/version");
+      if(!ContainerSyncPolicy.changed(version.updatedAt,lastCloudUpdate)){lastCloudReadAt=nowText();syncLabel("已同步");return}
+      const payload=await requestState();if(syncTimer||stateDirty||stateWritePromise)return;
+      if(payload.user){session.user=payload.user;session.role=payload.user.role}
+      if(payload.updatedAt&&payload.updatedAt!==lastCloudUpdate){const accounts=data.accounts||[];suppressCloudSave=true;
+        data=migrate(payload.state||seed());data.accounts=accounts;lastCloudUpdate=payload.updatedAt;
+        lastSyncedState=JSON.parse(JSON.stringify(sharedState()));saveLocal();suppressCloudSave=false;renderShell();render();toast("已同步最新预约数据")}
+      lastCloudReadAt=nowText();syncLabel("已同步");
+    }catch{if(!stateDirty&&!stateWritePromise&&!syncBlockedByConflict)syncLabel("云端读取失败，数据可能不是最新")}
+    finally{suppressCloudSave=false}
+  }
+  async function prepareSyncConflict(){
+    const payload=await requestState(true),remoteData=migrate(payload.state||seed()),{accounts:ignored,...remote}=remoteData;
+    syncConflict={remote,updatedAt:payload.updatedAt||"",comparison:ContainerSyncPolicy.mergeSharedState(lastSyncedState||remote,sharedState(),remote)};
+    showSyncConflict();
+  }
+  function showSyncConflict(){
+    if(!syncConflict)return;
+    let layer=$("#sync-conflict-layer");if(!layer){layer=document.createElement("div");layer.id="sync-conflict-layer";layer.className="sync-conflict-layer";document.body.appendChild(layer)}
+    const count=syncConflict.comparison.conflicts.length;
+    layer.innerHTML=`<section class="sync-conflict-card" role="alertdialog" aria-modal="true" aria-labelledby="sync-conflict-title"><h2 id="sync-conflict-title">云端数据已被其他账号更新</h2><p>你的修改仍保留在本机，尚未覆盖云端。${count?`有 ${count} 处修改与云端重叠，暂不能自动合并。`:"修改没有重叠，可以安全合并后重新提交。"}</p><div class="sync-conflict-actions"><button class="btn" type="button" id="sync-conflict-download">下载本地草稿</button>${count?'<button class="btn danger" type="button" id="sync-conflict-discard" disabled>放弃本地修改并读取云端</button>':'<button class="btn primary" type="button" id="sync-conflict-merge">合并并重新提交</button>'}<button class="btn" type="button" id="sync-conflict-later">稍后处理</button></div></section>`;
+    layer.querySelector("#sync-conflict-download").onclick=downloadSyncDraft;
+    layer.querySelector("#sync-conflict-discard")?.addEventListener("click",discardSyncConflict);
+    layer.querySelector("#sync-conflict-merge")?.addEventListener("click",resolveSyncConflict);
+    layer.querySelector("#sync-conflict-later").onclick=()=>layer.remove();
+  }
+  function downloadSyncDraft(){const blob=new Blob([JSON.stringify(sharedState())],{type:"application/json"}),link=document.createElement("a");link.href=URL.createObjectURL(blob);link.download=`货柜预约-未同步草稿-${nowText().replace(/[: ]/g,"-")}.json`;link.click();setTimeout(()=>URL.revokeObjectURL(link.href),1000);const discard=$("#sync-conflict-discard");if(discard)discard.disabled=false;toast("本地草稿已下载，请妥善保管")}
+  async function discardSyncConflict(){if(!window.confirm("已下载本地草稿？继续将放弃本机未同步的修改，并读取云端最新数据。"))return;try{const payload=await requestState(true),accounts=data.accounts||[];suppressCloudSave=true;data=migrate(payload.state||seed());data.accounts=accounts;lastCloudUpdate=payload.updatedAt||"";lastSyncedState=JSON.parse(JSON.stringify(sharedState()));stateDirty=false;syncBlockedByConflict=false;syncConflict=null;lastCloudReadAt=nowText();saveLocal();clearPendingDraft();$("#sync-conflict-layer")?.remove();syncLabel("已同步");renderShell();render()}catch(error){syncLabel("云端读取失败，数据可能不是最新");toast(error.message)}finally{suppressCloudSave=false}}
+  async function resolveSyncConflict(){
+    const button=$("#sync-conflict-merge");if(button)button.disabled=true;
+    try{
+      const payload=await requestState(true),remoteData=migrate(payload.state||seed()),{accounts:ignored,...remote}=remoteData;
+      const comparison=ContainerSyncPolicy.mergeSharedState(lastSyncedState||remote,sharedState(),remote);
+      if(comparison.conflicts.length){syncConflict={remote,updatedAt:payload.updatedAt||"",comparison};showSyncConflict();return}
+      const accounts=data.accounts||[];suppressCloudSave=true;data=migrate(comparison.state);data.accounts=accounts;
+      lastCloudUpdate=payload.updatedAt||"";lastSyncedState=JSON.parse(JSON.stringify(remote));
+      stateDirty=true;syncBlockedByConflict=false;syncConflict=null;saveLocal();persistPendingDraft();suppressCloudSave=false;
+      $("#sync-conflict-layer")?.remove();await pushState();renderShell();render();toast("本地修改和云端更新已合并并保存");
+    }catch(error){toast(error.message)}
+    finally{suppressCloudSave=false;if(button?.isConnected)button.disabled=false}
+  }
+  async function retryCloudSync(){if(syncBlockedByConflict){try{await prepareSyncConflict()}catch(error){syncLabel("数据冲突，云端读取失败");toast(error.message)}return}if(syncTimer||stateDirty||stateWritePromise){try{await flushBusinessData()}catch(error){toast(error.message)}return}if(hasUnsavedFormFields())return toast("请先保存或关闭正在编辑的内容，再刷新云端数据");try{await refreshState();renderShell();render()}catch(error){toast(error.message)}}
   function stopCloudPolling(){clearInterval(cloudPollTimer);cloudPollTimer=null}
   function startCloudPolling(){stopCloudPolling();if(!session.user||document.hidden)return;cloudPollTimer=setInterval(pollCloudState,CLOUD_POLL_INTERVAL)}
   function handleVisibilityChange(){if(document.hidden){stopCloudPolling();return}checkAppVersion();if(session.user){pollCloudState();startCloudPolling()}}
   function reloadForVersion(){location.replace(cleanDocumentUrl({home:true}))}
-  function showUpdatePrompt(version){if(updatePromptVisible)return;updatePromptVisible=true;let seconds=30;const layer=document.createElement("div");layer.id="app-update-layer";layer.className="app-update-layer";layer.innerHTML=`<section class="app-update-card" role="alertdialog" aria-modal="true" aria-labelledby="app-update-title"><div class="app-update-icon">↻</div><h2 id="app-update-title">系统已发布新版本</h2><p>为避免继续使用旧页面，系统将在 <strong id="app-update-countdown">${seconds}</strong> 秒后自动刷新。请先确认当前填写内容已经保存。</p><button id="app-update-refresh" class="btn primary" type="button">立即刷新</button></section>`;document.body.appendChild(layer);const refresh=()=>reloadForVersion(version);layer.querySelector("#app-update-refresh")?.addEventListener("click",refresh);updateCountdownTimer=setInterval(()=>{seconds-=1;const countdown=layer.querySelector("#app-update-countdown");if(countdown)countdown.textContent=String(Math.max(seconds,0));if(seconds<=0){clearInterval(updateCountdownTimer);updateCountdownTimer=null;refresh()}},1000)}
-  async function checkAppVersion(){if(document.hidden||updatePromptVisible)return;try{const response=await fetch(`version.json?t=${Date.now()}`,{cache:"no-store"});if(!response.ok)return;const manifest=await response.json();const latest=String(manifest.version||"").trim();if(latest&&latest!==APP_RELEASE)showUpdatePrompt(latest)}catch{}}
+  function hasUnsavedFormFields(){for(const field of editedFields)if(!field.isConnected)editedFields.delete(field);return editedFields.size>0}
+  function hasUnsavedWork(){return !!(stateDirty||syncTimer||stateWritePromise||syncBlockedByConflict||hasUnsavedFormFields())}
+  function showUpdatePrompt(version){
+    if(updatePromptVisible)return;updatePromptVisible=true;deferredUpdateVersion="";let seconds=30;
+    const layer=document.createElement("div");layer.id="app-update-layer";layer.className="app-update-layer";
+    layer.innerHTML=`<section class="app-update-card" role="alertdialog" aria-modal="true" aria-labelledby="app-update-title"><div class="app-update-icon">↻</div><h2 id="app-update-title">系统已发布新版本</h2><p>系统将在 <strong id="app-update-countdown">${seconds}</strong><span id="app-update-note"> 秒后刷新。若有未保存内容，倒计时会暂停。</span></p><div class="app-update-actions"><button id="app-update-later" class="btn" type="button">返回继续保存</button><button id="app-update-refresh" class="btn primary" type="button">立即刷新</button></div></section>`;
+    document.body.appendChild(layer);
+    const refresh=()=>{if(hasUnsavedWork()){toast("请先保存或关闭正在编辑的内容，避免丢失修改");return false}reloadForVersion(version);return true};
+    layer.querySelector("#app-update-refresh")?.addEventListener("click",refresh);
+    const later=layer.querySelector("#app-update-later");
+    if(later){later.hidden=!hasUnsavedWork();later.addEventListener("click",()=>{deferredUpdateVersion=version;clearInterval(updateCountdownTimer);updateCountdownTimer=null;updatePromptVisible=false;layer.remove()})}
+    updateCountdownTimer=setInterval(()=>{const paused=hasUnsavedWork(),countdown=layer.querySelector("#app-update-countdown"),note=layer.querySelector("#app-update-note");if(later)later.hidden=!paused;
+      if(paused){if(note)note.textContent="；有未保存内容，更新已暂停。";if(countdown)countdown.textContent="暂停";return}
+      if(note)note.textContent=" 秒后刷新。";seconds-=1;if(countdown)countdown.textContent=String(Math.max(seconds,0));
+      if(seconds<=0){if(refresh()){clearInterval(updateCountdownTimer);updateCountdownTimer=null}else seconds=30}
+    },1000);
+  }
+  async function checkAppVersion(){if(document.hidden||updatePromptVisible||(deferredUpdateVersion&&hasUnsavedWork()))return;try{const response=await fetch(`version.json?t=${Date.now()}`,{cache:"no-store"});if(!response.ok)return;const manifest=await response.json();const latest=String(manifest.version||"").trim();if(latest&&latest!==APP_RELEASE)showUpdatePrompt(latest)}catch{}}
   function startVersionChecks(){clearInterval(versionCheckTimer);checkAppVersion();versionCheckTimer=setInterval(checkAppVersion,VERSION_CHECK_INTERVAL)}
   async function refreshAccounts(){const payload=await api("/api/accounts");data.accounts=payload.accounts||[];saveLocal();return data.accounts}
   const warehouse=id=>data.warehouses.find(x=>x.id===id),customer=code=>data.customers.find(x=>x.code===code),container=id=>data.containers.find(x=>x.id===id),slot=id=>data.slots.find(x=>x.id===id);
@@ -128,8 +227,25 @@
   const val=id=>$(id)?.value?.trim()||"";
   function showLogin(){$("#app").classList.add("is-hidden");$("#login-screen").classList.remove("is-hidden");$("#login-screen").innerHTML=`<section class="login-card-wrap login-only"><div class="login-card"><div class="login-brand"><span class="brand-mark" aria-hidden="true">${uiIcon("container")}</span><strong>货柜预约调度台</strong></div><div class="login-eyebrow">LOGISTICS CONTROL PLATFORM · SIGNATURE EDITION</div><h2>登录工作台</h2><p>使用已分配的账号进入货柜预约系统。</p><div class="login-fields"><div class="field"><label for="login-account">账号</label><input id="login-account" class="input" placeholder="请输入账号" autocomplete="username" onkeydown="if(event.key==='Enter') App.login()"></div><div class="field"><label for="login-password">密码</label><div class="password-field"><input id="login-password" class="input" type="password" placeholder="请输入密码" autocomplete="current-password" onkeydown="if(event.key==='Enter') App.login()"><button class="password-toggle icon-btn" type="button" aria-label="显示密码" title="显示密码" onclick="App.togglePassword()">${uiIcon("eye")}</button></div></div></div><button class="btn primary login-btn" onclick="App.login()">登录工作台</button><p class="login-support">账号由后台 IT 管理 · 需要协助请联系系统管理员</p></div></section>`}
   function togglePassword(){const input=$("#login-password"),button=$(".password-toggle");if(!input||!button)return;const visible=input.type==="password";input.type=visible?"text":"password";button.innerHTML=uiIcon(visible?"eyeOff":"eye");button.setAttribute("aria-label",visible?"隐藏密码":"显示密码");button.title=visible?"隐藏密码":"显示密码"}
-  async function login(){const account=val("#login-account"),password=$("#login-password")?.value||"",button=$(".login-btn");if(!account)return fieldError("#login-account","请输入账号");if(!password)return fieldError("#login-password","请输入密码");button.disabled=true;button.setAttribute("aria-busy","true");button.textContent="正在登录…";try{const payload=await api("/api/auth/login",{method:"POST",body:JSON.stringify({account,password})}),a=payload.user;session.token=payload.token||"";sessionStorage.setItem("container-session-token",session.token);session.user=a;session.role=a.role;session.view=defaultViewFor(a);await refreshState();if(isIT())await refreshAccounts();else data.accounts=[];startCloudPolling();$("#login-screen").classList.add("is-hidden");$("#app").classList.remove("is-hidden");renderShell();render()}catch(error){session.token="";sessionStorage.removeItem("container-session-token");toast(error.message)}finally{if(button){button.disabled=false;button.removeAttribute("aria-busy");button.textContent="登录工作台"}}}
-  async function logout(){try{if(canEditSharedState())await flushBusinessData();await api("/api/auth/logout",{method:"POST",body:"{}"})}catch{}stopCloudPolling();clearContainerSelection();session.role=null;session.user=null;session.token="";sessionStorage.removeItem("container-session-token");data.accounts=[];saveLocal();showLogin()}
+  async function login(){
+    const account=val("#login-account"),password=$("#login-password")?.value||"",button=$(".login-btn");
+    if(!account)return fieldError("#login-account","请输入账号");if(!password)return fieldError("#login-password","请输入密码");
+    button.disabled=true;button.setAttribute("aria-busy","true");button.textContent="正在登录…";
+    try{const payload=await api("/api/auth/login",{method:"POST",body:JSON.stringify({account,password})}),a=payload.user;
+      session.token=payload.token||"";sessionStorage.setItem("container-session-token",session.token);session.user=a;session.role=a.role;session.view=defaultViewFor(a);
+      let pending=null;try{pending=JSON.parse(localStorage.getItem(pendingKey()))}catch{}
+      if(pending?.state&&pending?.base){data=migrate(pending.state);lastSyncedState=pending.base;lastCloudUpdate=pending.version||"";stateDirty=true;syncBlockedByConflict=true;syncLabel("本机有未同步草稿");try{await prepareSyncConflict()}catch{syncLabel("本机草稿未同步，云端读取失败")}}
+      else await refreshState();
+      if(isIT())await refreshAccounts();else data.accounts=[];
+      startCloudPolling();$("#login-screen").classList.add("is-hidden");$("#app").classList.remove("is-hidden");editedFields.clear();renderShell();render();
+    }catch(error){session.token="";sessionStorage.removeItem("container-session-token");toast(error.message)}
+    finally{if(button){button.disabled=false;button.removeAttribute("aria-busy");button.textContent="登录工作台"}}
+  }
+  async function logout(){
+    if(stateDirty||stateWritePromise||syncBlockedByConflict){try{await flushBusinessData()}catch(error){toast(`仍有未同步的修改：${error.message}`);if(syncBlockedByConflict)showSyncConflict();return}}
+    try{await api("/api/auth/logout",{method:"POST",body:"{}"})}catch{}
+    stopCloudPolling();clearContainerSelection();editedFields.clear();session.role=null;session.user=null;session.token="";sessionStorage.removeItem("container-session-token");data.accounts=[];saveLocal();showLogin();
+  }
   function visibleNavItems(){if(isIT())return navItems.it;const seen=new Set(),items=[];accountRoles(session.user).forEach(role=>(navItems[role]||[]).forEach(item=>{if(!seen.has(item[0])){seen.add(item[0]);items.push(item)}}));return items}
   const navIconPaths={
     dashboard:'<rect x="3" y="3" width="7" height="7" rx="1"/><rect x="14" y="3" width="7" height="7" rx="1"/><rect x="3" y="14" width="7" height="7" rx="1"/><rect x="14" y="14" width="7" height="7" rx="1"/>',
@@ -148,7 +264,7 @@
   function decorateActionIcons(root){const buttons=root.matches?.("button")?[root]:root.querySelectorAll?.("button")||[];for(const button of buttons){if(button.dataset.iconized)continue;const first=button.firstChild,last=button.lastChild,lead=first?.nodeType===Node.TEXT_NODE?first.textContent.match(/^(\s*)([＋⚡‹×])\s*/):null,tail=last?.nodeType===Node.TEXT_NODE?last.textContent.match(/\s*([›])\s*$/):null;if(lead){const icon=document.createElement("span");icon.className="button-icon";icon.setAttribute("aria-hidden","true");icon.innerHTML=uiIcon(({"＋":"plus","⚡":"bolt","‹":"chevronLeft","×":"close"})[lead[2]]);first.textContent=first.textContent.slice(lead[0].length);button.prepend(icon);button.dataset.iconized="true"}else if(tail){const icon=document.createElement("span");icon.className="button-icon";icon.setAttribute("aria-hidden","true");icon.innerHTML=uiIcon("chevronRight");last.textContent=last.textContent.slice(0,-tail[0].length);button.append(icon);button.dataset.iconized="true"}}}
   const navGroups=[{label:"工作台",views:["dashboard","ops-dashboard","it-dashboard"]},{label:"预约与调度",views:["booking","audit","slots","super","warehouse-calendar","warehouse-tasks"]},{label:"基础数据",views:["containers","customers","warehouses","data-admin"]},{label:"系统管理",views:["audit-logs","accounts"]}];
   function navGroupFor(view){return navGroups.find(group=>group.views.includes(view))?.label||"工作台"}
-  function renderShell(){const labels=roleLabels(session.user),items=visibleNavItems();syncLabel(stateDirty?"未同步到云端":"已同步");$("#role-pill").textContent=`当前权限 · ${labels}`;$("#nav").innerHTML=navGroups.map(group=>{const groupItems=items.filter(([view])=>group.views.includes(view));return groupItems.length?`<div class="nav-group"><div class="nav-group-label">${group.label}</div>${groupItems.map(([view,,label])=>`<button class="nav-item ${session.view===view?"active":""}" type="button" title="${esc(label)}" aria-label="${esc(label)}" ${session.view===view?'aria-current="page"':""} onclick="App.go('${view}')"><span class="nav-icon">${navIconMarkup(view)}</span><span class="nav-label">${esc(label)}</span>${view==="audit"&&pendingCount()?`<span class="count-chip">${pendingCount()}</span>`:""}</button>`).join("")}</div>`:""}).join("");$("#profile-button").innerHTML=`<span class="profile-avatar" aria-hidden="true">${esc((session.user?.name||"U").slice(0,1))}</span><span class="profile-copy"><strong>${esc(session.user?.name)} · ${esc(labels)}</strong><span>退出或切换账号</span></span>`;$("#profile-button").setAttribute("aria-label",`${session.user?.name||"账号"}，退出或切换账号`);$("#profile-button").title="退出或切换账号";$("#profile-button").onclick=logout;const crumb=$("#page-breadcrumb");if(crumb)crumb.textContent=navGroupFor(session.view)}
+  function renderShell(){const labels=roleLabels(session.user),items=visibleNavItems();syncLabel(syncStatusText);$("#role-pill").textContent=`当前权限 · ${labels}`;$("#nav").innerHTML=navGroups.map(group=>{const groupItems=items.filter(([view])=>group.views.includes(view));return groupItems.length?`<div class="nav-group"><div class="nav-group-label">${group.label}</div>${groupItems.map(([view,,label])=>`<button class="nav-item ${session.view===view?"active":""}" type="button" title="${esc(label)}" aria-label="${esc(label)}" ${session.view===view?'aria-current="page"':""} onclick="App.go('${view}')"><span class="nav-icon">${navIconMarkup(view)}</span><span class="nav-label">${esc(label)}</span>${view==="audit"&&pendingCount()?`<span class="count-chip">${pendingCount()}</span>`:""}</button>`).join("")}</div>`:""}).join("");$("#profile-button").innerHTML=`<span class="profile-avatar" aria-hidden="true">${esc((session.user?.name||"U").slice(0,1))}</span><span class="profile-copy"><strong>${esc(session.user?.name)} · ${esc(labels)}</strong><span>退出或切换账号</span></span>`;$("#profile-button").setAttribute("aria-label",`${session.user?.name||"账号"}，退出或切换账号`);$("#profile-button").title="退出或切换账号";$("#profile-button").onclick=logout;const crumb=$("#page-breadcrumb");if(crumb)crumb.textContent=navGroupFor(session.view)}
   async function go(view){if(view!=="containers")clearContainerSelection();session.view=view;$(".sidebar").classList.remove("open");document.body.classList.remove("mobile-nav-open");$("#mobile-menu").setAttribute("aria-expanded","false");if(view==="accounts"&&isIT()){try{await refreshAccounts()}catch(error){toast(error.message)}}renderShell();if(view==="audit-logs"){renderAuditLogs();await loadAuditLogs();return}render()}
   const pendingCount=()=>data.bookings.filter(b=>b.status==="pending"&&isContainerVisible(container(b.containerId))).length,activeBookings=()=>data.bookings.filter(b=>activeStatuses.includes(b.status)&&isContainerVisible(container(b.containerId)));
   function render(){if(!session.role){showLogin();return}const views={dashboard:renderDashboard,containers:renderContainers,booking:renderBookingCenter,customers:renderCustomers,warehouses:renderWarehouses,"ops-dashboard":renderOpsDashboard,audit:renderAudit,slots:renderSlots,super:renderSuperView,"warehouse-calendar":renderWarehouseCalendar,"warehouse-tasks":renderWarehouseTasks,"audit-logs":renderAuditLogs,"it-dashboard":renderITDashboard,"data-admin":renderDataAdmin,accounts:renderAccounts};(views[session.view]||views[defaultViewFor(session.user)])()}
@@ -282,12 +398,23 @@
   function changeCalendarMonth(delta){const [year,month]=selectedCalendarMonth().split("-").map(Number),next=new Date(Date.UTC(year,month-1+Number(delta||0),1,12));session.filters.calendarMonth=`${next.getUTCFullYear()}-${pad(next.getUTCMonth()+1)}`;render()}
   function resetCalendarMonth(){session.filters.calendarMonth=plusDays(0).slice(0,7);render()}
   /* Calendar presentation only: appointment and capacity rules remain unchanged. */
-  function calendarCapacity(date,wid){
-    const warehouses=wid==="all"?accessibleWarehouses().filter(w=>w.active):accessibleWarehouses().filter(w=>w.id===wid&&w.active);
-    const configured=warehouses.filter(w=>data.slots.some(s=>s.warehouse===w.id&&s.date===date&&s.active&&!s.superOnly));
+  function buildCalendarIndex(wid){
+    const slotById=new Map(data.slots.map(item=>[item.id,item])),containerById=new Map(data.containers.map(item=>[item.id,item]));
+    const allowed=new Set(accessibleWarehouses().filter(w=>w.active&&(wid==="all"||w.id===wid)).map(w=>w.id));
+    const configured=new Map(),used=new Map(),bookings=new Map();
+    for(const item of data.slots){if(!item.active||item.superOnly||!allowed.has(item.warehouse))continue;if(!configured.has(item.date))configured.set(item.date,new Set());configured.get(item.date).add(item.warehouse)}
+    for(const booking of data.bookings){const item=containerById.get(booking.containerId),target=slotById.get(booking.slotId);if(!item||!target)continue;
+      if(occupiedStatuses.includes(booking.status)){const key=dailyKey(item.warehouse,target.date);used.set(key,(used.get(key)||0)+1)}
+      if(!["confirmed","arrived","unloading","completed","departed"].includes(booking.status)||!allowed.has(item.warehouse)||!isContainerVisible(item))continue;
+      if(!bookings.has(target.date))bookings.set(target.date,[]);bookings.get(target.date).push(booking);
+    }
+    return {configured,used,bookings};
+  }
+  function calendarCapacity(date,wid,index){
+    const configured=[...(index.configured.get(date)||[])];
     if(!configured.length)return null;
-    const total=configured.reduce((sum,w)=>sum+dailyCap(w.id,date),0);
-    const used=configured.reduce((sum,w)=>sum+dailyCount(w.id,date),0);
+    const total=configured.reduce((sum,id)=>sum+dailyCap(id,date),0);
+    const used=configured.reduce((sum,id)=>sum+(index.used.get(dailyKey(id,date))||0),0);
     return {total,used,remaining:Math.max(0,total-used),percent:total?Math.min(100,Math.round(used/total*100)):0};
   }
   function calendarCapacityMarkup(capacity){
@@ -303,14 +430,14 @@
     setHeader("仓库日历","按月份查看历史及未来预约，点击日期查看货柜详情",
       `<div class="signature-calendar-toolbar"><select class="select signature-calendar-warehouse" aria-label="筛选仓库" onchange="App.setFilter('warehouse',this.value)">${warehouseFilterOptions(selectedWid)}</select><div class="signature-calendar-month-controls" role="group" aria-label="切换日历月份"><button class="btn" type="button" onclick="App.changeCalendarMonth(-1)" aria-label="上一个月">上月</button><button class="btn" type="button" onclick="App.resetCalendarMonth()">本月</button><button class="btn" type="button" onclick="App.changeCalendarMonth(1)" aria-label="下一个月">下月</button></div><input class="input calendar-month-filter" type="month" aria-label="选择日历月份" value="${calendarMonth}" onchange="App.setCalendarMonth(this.value)"><button class="btn signature-calendar-export" type="button" onclick="App.exportMonth()">导出所选月份</button></div>`);
     const todayDate=plusDays(0),[y,month]=calendarMonth.split("-").map(Number),m=month-1;
-    const first=new Date(Date.UTC(y,m,1,12)),offset=(first.getUTCDay()+6)%7,start=new Date(Date.UTC(y,m,1-offset,12)),days=[];
+    const first=new Date(Date.UTC(y,m,1,12)),offset=(first.getUTCDay()+6)%7,start=new Date(Date.UTC(y,m,1-offset,12)),days=[],calendarIndex=buildCalendarIndex(selectedWid);
     let monthPlanned=0,monthArrived=0,monthCompleted=0;
     for(let i=0;i<42;i++){
       const d=new Date(start);d.setUTCDate(start.getUTCDate()+i);
-      const date=d.toISOString().slice(0,10),bs=warehouseBookings(date,selectedWid),hasSuper=bs.some(b=>b.super);
+      const date=d.toISOString().slice(0,10),bs=calendarIndex.bookings.get(date)||[],hasSuper=bs.some(b=>b.super);
       const normal=bs.filter(b=>arrivalState(b)==="normal").length,abnormal=bs.filter(b=>arrivalState(b)==="abnormal").length;
       const unloading=bs.filter(b=>b.status==="unloading").length,completed=bs.filter(b=>["completed","departed"].includes(b.status)).length;
-      const capacity=calendarCapacity(date,selectedWid),inMonth=d.getUTCMonth()===m,isWeekend=i%7>=5;
+      const capacity=calendarCapacity(date,selectedWid,calendarIndex),inMonth=d.getUTCMonth()===m,isWeekend=i%7>=5;
       if(inMonth){monthPlanned+=bs.length;monthArrived+=bs.filter(b=>!!b.arrivedAt).length;monthCompleted+=completed}
       const metrics=calendarMetric("正常到仓",normal,"is-normal")+calendarMetric("异常到仓",abnormal,"is-abnormal")+calendarMetric("卸柜中",unloading,"is-unloading")+calendarMetric("已完成",completed,"is-completed");
       days.push(`<button type="button" class="calendar-day signature-calendar-day${inMonth?"":" is-outside"}${isWeekend?" is-weekend":""}${date===todayDate?" is-today":""}" aria-label="${date}，预约 ${bs.length} 柜${capacity?`，已用容量 ${capacity.used}/${capacity.total}，剩余 ${capacity.remaining}${capacity.used>capacity.total?`，超额 ${capacity.used-capacity.total}`:""}`:""}${hasSuper?"，含超级预约":""}" ${date===todayDate?'aria-current="date"':""} onclick="App.openDay('${date}')"><span class="signature-day-top"><span class="signature-day-number">${d.getUTCDate()}</span>${hasSuper?'<span class="signature-day-super">超级预约</span>':""}</span>${bs.length||capacity?`<span class="signature-day-main"><strong>${bs.length}</strong><span>预约货柜</span></span>`:""}${metrics?`<span class="signature-day-metrics">${metrics}</span>`:""}${calendarCapacityMarkup(capacity)}</button>`);
@@ -454,5 +581,7 @@
 
   window.App={login,togglePassword,logout,go,setFilter,setListPage,setListPageSize,selectContainer,selectContainerPage,clearContainerSelection,toggleBatchMenu,openBatchAction,submitBatchAction,statusMenuToggled,toggleStatus,closeModal,closeDrawer,applyAuditFilters,resetAuditFilters,openAuditTimeline,openAddContainer,addContainer,openEditContainer,saveContainerQuantity,openMoveContainer,moveContainerWarehouse,cancelContainer,openBooking,changeBookingMonth,updateBookingQuantity,chooseBookingDate,chooseBookingSlot,submitBooking,openBatchBooking,downloadBookingTemplate,importBookings,openDetail,openImport,downloadTemplate,importContainersXlsx,openReview,approveBooking,rejectBooking,openReschedule,submitReschedule,acceptReschedule,rejectReschedule,cancelBooking,openAddSlot,renderSlotModal,updateSlotRow,addSlotRow,removeSlotRow,toggleSlotDate,changeSlotMonth,removeSlotDate,addSlots,openSlotDay,openSlotQuantity,saveSlotQuantity,toggleSlotActive,openSuperBooking,openSuperList,toggleSuperList,searchSuper,selectSuper,clearSuper,createSuperBooking,openArrival,markArrived,openUnloadStart,markUnloadStarted,openComplete,markCompleted,openDriverDeparture,markDriverDeparted,openWorkflowAction,submitWorkflowAction,openCancelArrival,cancelArrival,renderDataAdmin,filterAdminData,openAdminAudit,openAdminDataEditor,adminStatusChanged,saveAdminData,setCalendarMonth,changeCalendarMonth,resetCalendarMonth,openDay,exportDay,exportMonth,exportTasks,openCustomer,saveCustomer,toggleCustomer,openWarehouse,saveWarehouse,toggleWarehouse,openAccount,accountRoleChanged,saveAccount,toggleAccount};
   $("#modal").addEventListener("keydown",trapDialogTab);$("#drawer").addEventListener("keydown",trapDialogTab);
+  $("#sync-retry").addEventListener("click",retryCloudSync);
+  for(const eventName of ["input","change"])document.addEventListener(eventName,event=>{const field=event.target;if(field?.matches?.("input,textarea,select")&&field.closest("#view,#modal,#drawer,#login-screen"))editedFields.add(field)});
   $("#mobile-menu").addEventListener("click",()=>{const open=$(".sidebar").classList.toggle("open");$("#mobile-menu").setAttribute("aria-expanded",String(open));document.body.classList.toggle("mobile-nav-open",open)});$("#sidebar-scrim").addEventListener("click",()=>{$(".sidebar").classList.remove("open");document.body.classList.remove("mobile-nav-open");$("#mobile-menu").setAttribute("aria-expanded","false")});$("#sidebar-collapse").addEventListener("click",()=>{const collapsed=$("#app").classList.toggle("sidebar-collapsed");$("#sidebar-collapse").setAttribute("aria-label",collapsed?"展开导航":"折叠导航");$("#sidebar-collapse").title=collapsed?"展开导航":"折叠导航"});$("#modal").addEventListener("click",e=>{if(e.target.id==="modal")closeModal()});$("#drawer").addEventListener("click",e=>{if(e.target.id==="drawer")closeDrawer()});document.addEventListener("click",e=>{if(!e.target.closest?.(".search-wrap")){const box=$("#super-results"),input=$("#super-search");box?.classList.remove("open");input?.setAttribute("aria-expanded","false")}});document.addEventListener("keydown",e=>{if(e.key==="Escape"){closeModal();closeDrawer();$(".sidebar").classList.remove("open");document.body.classList.remove("mobile-nav-open");$("#mobile-menu").setAttribute("aria-expanded","false")}});document.addEventListener("visibilitychange",handleVisibilityChange);const iconObserver=new MutationObserver(changes=>{for(const change of changes)for(const node of change.addedNodes)if(node.nodeType===Node.ELEMENT_NODE)decorateActionIcons(node)});iconObserver.observe(document.body,{childList:true,subtree:true});showLogin();decorateActionIcons(document);registerWebMCP();startVersionChecks();
 })();

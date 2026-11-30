@@ -265,3 +265,13 @@ svg{flex:none}
 @media(max-width:1550px){.signature-kpi-grid{grid-template-columns:repeat(3,minmax(0,1fr))}}
 @media(max-width:1050px){.signature-operations-grid{grid-template-columns:1fr}}
 @media(max-width:760px){.signature-intro{padding:16px;align-items:flex-start;flex-direction:column}.signature-kpi-grid{grid-template-columns:repeat(2,minmax(0,1fr))}.signature-stat{min-height:108px}.signature-system-counts{grid-template-columns:1fr}.signature-date{font-size:12px}.signature-calendar-panel-head{align-items:flex-start;flex-direction:column}.signature-month-summary{gap:12px;font-size:12px}.signature-calendar-legend{padding:10px 14px;gap:10px}}
+/* Cloud state and conflict recovery. */
+.app-update-actions{display:flex;justify-content:center;flex-wrap:wrap;gap:8px}
+.app-update-actions [hidden]{display:none}
+.page-actions .sync-retry{min-height:32px;padding:0 10px;font-size:12px;white-space:nowrap}
+.sync-conflict-layer{position:fixed;inset:0;z-index:1100;display:grid;place-items:center;padding:20px;background:rgba(17,29,45,.54)}
+.sync-conflict-card{width:min(520px,100%);padding:28px;border:1px solid var(--border-default);border-radius:var(--radius-xl);background:var(--surface);box-shadow:var(--shadow-modal)}
+.sync-conflict-card h2{margin:0 0 10px;font-size:20px;line-height:1.35}
+.sync-conflict-card p{margin:0 0 22px;color:var(--text-secondary);line-height:1.6}
+.sync-conflict-actions{display:flex;flex-wrap:wrap;gap:8px}
+@media(max-width:420px){.sync-conflict-card{padding:20px}.sync-conflict-actions .btn{width:100%}}
