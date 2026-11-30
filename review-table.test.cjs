@@ -29,6 +29,9 @@ test("a pending booking renders its actual review fields and action", () => {
     warehouse: () => ({ name: "DE06" }),
     bookingCount: () => 2,
     cnDate: () => "12月9日",
+    displayDateTime: () => "2026-12-08 10:00",
+    reviewWaitingMinutes: () => 70,
+    reviewWaitingLabel: () => "1 小时",
     esc: (value) => String(value ?? ""),
     paginateRows: (_, rows) => ({ rows, footer: "" }),
   };
@@ -37,6 +40,7 @@ test("a pending booking renders its actual review fields and action", () => {
   assert.match(context.result, /BK-example/);
   assert.match(context.result, /12月9日 08:30/);
   assert.match(context.result, /该 Slot 已满/);
+  assert.match(context.result, /已等待 1 小时/);
   assert.match(context.result, /App\.openReview\('BK-example'\)/);
   assert.doesNotMatch(context.result, /德国时间/);
 });
