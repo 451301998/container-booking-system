@@ -1,6 +1,6 @@
 (() => {
   const STORAGE_KEY="container-booking-production-v1",PENDING_KEY_PREFIX="container-booking-pending-v1-";
-  const APP_RELEASE="20261126-external-signature-r1",VERSION_CHECK_INTERVAL=120000;
+  const APP_RELEASE="20261130-external-sync-r1",VERSION_CHECK_INTERVAL=120000;
   function cleanDocumentUrl({home=false}={}){const url=new URL(location.href);url.search="";if(home){url.hash="";if(url.pathname.endsWith("/index.html"))url.pathname=url.pathname.slice(0,-"index.html".length)}return url.toString()}
   function clearDocumentQuery(){if(!location.search)return;const url=new URL(location.href);url.search="";history.replaceState(history.state,"",`${url.pathname}${url.hash}`)}
   clearDocumentQuery();
@@ -47,7 +47,12 @@
   const editedFields=new Set();
   function sharedState(){const {accounts,...state}=data;return state}
   function pendingKey(){return `${PENDING_KEY_PREFIX}${session.user?.id||session.user?.account||""}`}
-  function persistPendingDraft(){if(session.user)localStorage.setItem(pendingKey(),JSON.stringify({state:sharedState(),base:lastSyncedState,version:lastCloudUpdate}))}
+  let pendingDraftWarningShown=false;
+  function persistPendingDraft(){
+    if(!session.user)return;
+    try{localStorage.setItem(pendingKey(),JSON.stringify({state:sharedState(),base:lastSyncedState,version:lastCloudUpdate}));pendingDraftWarningShown=false}
+    catch{if(!pendingDraftWarningShown){pendingDraftWarningShown=true;toast("本机空间不足，无法保留离线草稿；请等待云端显示已同步后再离开页面","warning")}}
+  }
   function clearPendingDraft(){if(session.user)localStorage.removeItem(pendingKey())}
   const API_ORIGIN=location.hostname.endsWith(".app.tcloudbase.com")||location.hostname.endsWith(".tcloudbaseapp.com")?"":"https://container-booking-d6doib212e061e-1494951598.ap-shanghai.app.tcloudbase.com";
   async function api(path,options={}){const response=await fetch(`${API_ORIGIN}${path}`,{headers:{"Content-Type":"application/json",...(session.token?{Authorization:`Bearer ${session.token}`}:{}) ,...(options.headers||{})},...options});let payload={};try{payload=await response.json()}catch{}if(!response.ok){const error=new Error(payload.error||"云端服务暂时不可用");error.status=response.status;throw error;}return payload}
