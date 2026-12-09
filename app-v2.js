@@ -1,6 +1,6 @@
 (() => {
   const LEGACY_STORAGE_KEY="container-booking-production-v1",CACHE_KEY_PREFIX="container-booking-cache-v2-",PENDING_KEY_PREFIX="container-booking-pending-v1-";
-  const APP_RELEASE="20261130-workflow-ux-r1",VERSION_CHECK_INTERVAL=120000;
+  const APP_RELEASE="20261209-calendar-workflow-r1",VERSION_CHECK_INTERVAL=120000;
   function cleanDocumentUrl({home=false}={}){const url=new URL(location.href);url.search="";if(home){url.hash="";if(url.pathname.endsWith("/index.html"))url.pathname=url.pathname.slice(0,-"index.html".length)}return url.toString()}
   function clearDocumentQuery(){if(!location.search)return;const url=new URL(location.href);url.search="";history.replaceState(history.state,"",`${url.pathname}${url.hash}`)}
   clearDocumentQuery();
@@ -41,7 +41,7 @@
   let session={role:null,user:null,token:sessionStorage.getItem("container-session-token")||"",view:null,filters:{warehouse:"all",customer:"all",query:"",statuses:["draft","reschedule_pending"],slotDate:"",adminQuery:"",calendarMonth:plusDays(0).slice(0,7),taskDateMode:"focus",taskDate:plusDays(0),taskStatus:"all",taskQuery:"",reviewWarehouse:"all",reviewQuery:"",reviewFrom:"",reviewTo:""},pages:{},pageSizes:{},audit:{rows:[],total:0,page:1,pageSize:20,loading:false,filters:{query:"",warehouseId:"",eventType:"",operator:"",from:"",to:""}},statusMenuOpen:false,selectedDate:plusDays(0),superSelected:null,batchBookingPreview:null,batchBookingSubmitting:false};
   session.selectedContainerIds=new Set();session.batchMenuOpen=false;session.batchDraft=null;
   const CLOUD_POLL_INTERVAL=120000;
-  let suppressCloudSave=false,syncTimer=null,cloudPollTimer=null,lastCloudUpdate="",stateReadPromise=null,stateWritePromise=null,stateDirty=false,syncRetryCount=0,versionCheckTimer=null,updateCountdownTimer=null,updatePromptVisible=false,deferredUpdateVersion="";
+  let suppressCloudSave=false,syncTimer=null,cloudPollTimer=null,lastCloudUpdate="",stateReadPromise=null,stateWritePromise=null,stateDirty=false,syncRetryCount=0,versionCheckTimer=null,updateCountdownTimer=null,updatePromptVisible=false,deferredUpdateVersion="",activeCloudWrites=0;
   let syncStatusText="正在读取云端",lastCloudReadAt="",lastCloudWriteAt="",lastSyncedState=null,lastSyncedSerialized="",syncBlockedByConflict=false,syncConflict=null;
   const syncTimings={localSaveMs:0,serializeMs:0,requestMs:0,refreshMs:0,payloadBytes:0};
   const editedFields=new Set();
@@ -56,7 +56,16 @@
   }
   function clearPendingDraft(){if(session.user)localStorage.removeItem(pendingKey())}
   const API_ORIGIN=location.hostname.endsWith(".app.tcloudbase.com")||location.hostname.endsWith(".tcloudbaseapp.com")?"":"https://container-booking-d6doib212e061e-1494951598.ap-shanghai.app.tcloudbase.com";
-  async function api(path,options={}){const response=await fetch(`${API_ORIGIN}${path}`,{headers:{"Content-Type":"application/json",...(session.token?{Authorization:`Bearer ${session.token}`}:{}) ,...(options.headers||{})},...options});let payload={};try{payload=await response.json()}catch{}if(!response.ok){const error=new Error(payload.error||"云端服务暂时不可用");error.status=response.status;throw error;}return payload}
+  async function api(path,options={}){
+    const method=String(options.method||"GET").toUpperCase(),isWrite=!(["GET","HEAD","OPTIONS"].includes(method));
+    if(isWrite)activeCloudWrites++;
+    try{
+      const response=await fetch(`${API_ORIGIN}${path}`,{headers:{"Content-Type":"application/json",...(session.token?{Authorization:`Bearer ${session.token}`}:{}) ,...(options.headers||{})},...options});
+      let payload={};try{payload=await response.json()}catch{}
+      if(!response.ok){const error=new Error(payload.error||"云端服务暂时不可用");error.status=response.status;throw error}
+      return payload;
+    }finally{if(isWrite)activeCloudWrites--}
+  }
   let localCacheWarningShown=false;
   function saveLocal(){
     if(!session.user)return;
@@ -159,7 +168,7 @@
   function handleVisibilityChange(){if(document.hidden){stopCloudPolling();return}checkAppVersion();if(session.user){pollCloudState();startCloudPolling()}}
   function reloadForVersion(){location.replace(cleanDocumentUrl({home:true}))}
   function hasUnsavedFormFields(){for(const field of editedFields)if(!field.isConnected)editedFields.delete(field);return editedFields.size>0}
-  function hasUnsavedWork(){return !!(stateDirty||syncTimer||stateWritePromise||syncBlockedByConflict||hasUnsavedFormFields())}
+  function hasUnsavedWork(){return !!(stateDirty||syncTimer||stateWritePromise||syncBlockedByConflict||activeCloudWrites>0||hasUnsavedFormFields())}
   function showUpdatePrompt(version){
     if(updatePromptVisible)return;updatePromptVisible=true;deferredUpdateVersion="";let seconds=30;
     const layer=document.createElement("div");layer.id="app-update-layer";layer.className="app-update-layer";

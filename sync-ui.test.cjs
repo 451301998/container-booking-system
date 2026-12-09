@@ -21,6 +21,7 @@ test("a new-version countdown pauses while a form has unsaved input", () => {
   let tick, reloads = 0;
   const context = {
     editedFields, stateDirty: false, syncTimer: null, stateWritePromise: null, syncBlockedByConflict: false,
+    activeCloudWrites: 0,
     updatePromptVisible: false, updateCountdownTimer: null,
     document: { createElement: () => layer, body: { appendChild() {} } },
     setInterval: (callback) => { tick = callback; return 1; }, clearInterval() {},
@@ -33,6 +34,10 @@ test("a new-version countdown pauses while a form has unsaved input", () => {
   button.click();
   assert.equal(reloads, 0);
   field.isConnected = false;
+  context.activeCloudWrites = 1;
+  for (let i = 0; i < 30; i++) tick();
+  assert.equal(reloads, 0);
+  context.activeCloudWrites = 0;
   for (let i = 0; i < 30; i++) tick();
   assert.equal(reloads, 1);
 });
@@ -47,7 +52,7 @@ test("an update prompt can be dismissed and reappears after saving", async () =>
   }, remove() { removed = true; } };
   const context = {
     editedFields: new Set([field]), stateDirty: false, syncTimer: null, stateWritePromise: null,
-    syncBlockedByConflict: false, updatePromptVisible: false, deferredUpdateVersion: "", updateCountdownTimer: null,
+    syncBlockedByConflict: false, activeCloudWrites: 0, updatePromptVisible: false, deferredUpdateVersion: "", updateCountdownTimer: null,
     document: { hidden: false, createElement: () => layer, body: { appendChild() {} } },
     setInterval: () => 1, clearInterval: () => { cleared = true; },
     reloadForVersion() {}, toast() {}, APP_RELEASE: "v1",
@@ -67,4 +72,23 @@ test("an update prompt can be dismissed and reappears after saving", async () =>
   await context.checkAppVersion();
   assert.equal(fetches, 1);
   assert.equal(context.updatePromptVisible, true);
+});
+
+test("cloud write counter covers the full API request and clears on completion", async () => {
+  let release;
+  const pending = new Promise((resolve) => { release = resolve; });
+  const context = {
+    activeCloudWrites: 0,
+    API_ORIGIN: "",
+    session: { token: "" },
+    fetch: () => pending,
+  };
+  const apiStart = source.indexOf("  async function api(");
+  const apiEnd = source.indexOf("  let localCacheWarningShown", apiStart);
+  runInNewContext(source.slice(apiStart, apiEnd), context);
+  const request = context.api("/api/state", { method: "PUT", body: "{}" });
+  assert.equal(context.activeCloudWrites, 1);
+  release({ ok: true, json: async () => ({ updatedAt: "v2" }) });
+  await request;
+  assert.equal(context.activeCloudWrites, 0);
 });
