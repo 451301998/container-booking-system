@@ -79,6 +79,7 @@ test("a failed background read does not leave the status at already synced", asy
   const statuses = [];
   const context = {
     document: { hidden: false }, session: { user: { id: "user" } },
+    recordWritePending: false, lastCloudUpdate: "v1",
     syncTimer: null, stateDirty: false, stateWritePromise: null, syncBlockedByConflict: false,
     suppressCloudSave: false, api: async () => { throw new Error("offline"); },
     syncLabel: (value) => statuses.push(value), hasUnsavedFormFields: () => false,
@@ -88,4 +89,52 @@ test("a failed background read does not leave the status at already synced", asy
   context.hasUnsavedFormFields = () => true;
   await context.pollCloudState();
   assert.equal(statuses.at(-1), "编辑中，暂停云端检查");
+});
+
+function compactSaveContext(){
+  const data={customers:[{code:"A",name:"Old"},{code:"B",name:"Keep"}],logs:[]};
+  const context={
+    data, lastCloudUpdate:"v1", recordWritePending:false, stateDirty:false,
+    syncStatusText:"已同步", syncTimings:{}, Blob, performance,
+    sharedState:()=>data, saveLocal(){}, syncLabel(){}, nowText:()=>"15:40",
+    flushBusinessData:async()=>{}, refreshState:async()=>assert.fail("unexpected full read"),
+  };
+  runInNewContext(excerpt("function applySavedRecord(", "async function saveRecordEdit("),context);
+  return context;
+}
+
+test("one small PATCH waits for confirmation and updates only the saved customer",async()=>{
+  const context=compactSaveContext();
+  let release, started;
+  const requestStarted=new Promise((resolve)=>{started=resolve});
+  context.api=async(path,{method,body})=>{
+    assert.equal(path,"/api/customers/A");
+    assert.equal(method,"PATCH");
+    assert.deepEqual(JSON.parse(body),{expectedUpdatedAt:"v1",changes:{name:"New"}});
+    started();
+    return new Promise((resolve)=>{release=resolve});
+  };
+  const options={payload:{changes:{name:"New"}},collection:"customers",key:"code"};
+  const pending=context.saveCloudRecord("/api/customers/A",options);
+  await requestStarted;
+  assert.equal(context.data.customers[0].name,"Old");
+  await assert.rejects(context.saveCloudRecord("/api/customers/A",options),/等待/);
+  release({ok:true,previousUpdatedAt:"v1",updatedAt:"v2",record:{code:"A",name:"New"},legacyLog:{action:"编辑客户"}});
+  await pending;
+  assert.equal(context.data.customers[0].name,"New");
+  assert.equal(context.data.customers[1].name,"Keep");
+  assert.equal(context.lastCloudUpdate,"v2");
+  assert.equal(context.lastSyncedState.logs[0].action,"编辑客户");
+  assert.equal(context.recordWritePending,false);
+});
+
+test("a record response on a different base version cannot falsely advance the local snapshot",async()=>{
+  const context=compactSaveContext();
+  context.api=async()=>({ok:true,previousUpdatedAt:"v2",updatedAt:"v3",record:{code:"A",name:"New"}});
+  context.refreshState=async()=>{throw new Error("offline")};
+  const result=await context.saveCloudRecord("/api/customers/A",{collection:"customers",key:"code"});
+  assert.equal(result.refreshFailed,true);
+  assert.equal(context.lastCloudUpdate,"v1");
+  assert.equal(context.data.customers[0].name,"Old");
+  assert.equal(context.recordWritePending,false);
 });

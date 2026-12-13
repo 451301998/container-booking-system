@@ -1,6 +1,6 @@
 (() => {
   const LEGACY_STORAGE_KEY="container-booking-production-v1",CACHE_KEY_PREFIX="container-booking-cache-v2-",PENDING_KEY_PREFIX="container-booking-pending-v1-";
-  const APP_RELEASE="20261209-calendar-workflow-r1",VERSION_CHECK_INTERVAL=120000;
+  const APP_RELEASE="20261213-compact-save-r1",VERSION_CHECK_INTERVAL=120000;
   function cleanDocumentUrl({home=false}={}){const url=new URL(location.href);url.search="";if(home){url.hash="";if(url.pathname.endsWith("/index.html"))url.pathname=url.pathname.slice(0,-"index.html".length)}return url.toString()}
   function clearDocumentQuery(){if(!location.search)return;const url=new URL(location.href);url.search="";history.replaceState(history.state,"",`${url.pathname}${url.hash}`)}
   clearDocumentQuery();
@@ -43,6 +43,7 @@
   const CLOUD_POLL_INTERVAL=120000;
   let suppressCloudSave=false,syncTimer=null,cloudPollTimer=null,lastCloudUpdate="",stateReadPromise=null,stateWritePromise=null,stateDirty=false,syncRetryCount=0,versionCheckTimer=null,updateCountdownTimer=null,updatePromptVisible=false,deferredUpdateVersion="",activeCloudWrites=0;
   let syncStatusText="正在读取云端",lastCloudReadAt="",lastCloudWriteAt="",lastSyncedState=null,lastSyncedSerialized="",syncBlockedByConflict=false,syncConflict=null;
+  let recordWritePending=false;
   const syncTimings={localSaveMs:0,serializeMs:0,requestMs:0,refreshMs:0,payloadBytes:0};
   const editedFields=new Set();
   function sharedState(){const {accounts,...state}=data;return state}
@@ -118,18 +119,83 @@
     }catch(error){syncLabel("云端读取失败，数据可能不是最新");throw error}
     finally{suppressCloudSave=false}
   }
+  function applySavedRecord(result, collection, record, key){
+    if(!record?.[key]||!result.updatedAt||!lastCloudUpdate||result.previousUpdatedAt!==lastCloudUpdate||stateDirty)return false;
+    const rows=data[collection];
+    const index=rows.findIndex(row=>row[key]===record[key]);
+    if(index===-1)rows.push(record);
+    else rows[index]=record;
+    if(result.legacyLog)data.logs=[result.legacyLog,...data.logs].slice(0,200);
+    lastCloudUpdate=result.updatedAt;
+    lastSyncedSerialized=JSON.stringify(sharedState());
+    lastSyncedState=JSON.parse(lastSyncedSerialized);
+    saveLocal();
+    return true;
+  }
+  async function saveCloudRecord(path,{method="PATCH",payload,collection,resultField="record",key="id",signal}){
+    if(recordWritePending)throw new Error("请等待当前云端保存完成");
+    recordWritePending=true;
+    const previousLabel=syncStatusText;
+    try{
+      await flushBusinessData();
+      const started=performance.now();
+      const body=JSON.stringify({...payload,expectedUpdatedAt:lastCloudUpdate});
+      syncTimings.serializeMs=Math.round(performance.now()-started);
+      syncTimings.payloadBytes=new Blob([body]).size;
+      syncLabel("正在保存云端");
+      const requestAt=performance.now();
+      let result;
+      try{result=await api(path,{method,signal,body})}
+      finally{syncTimings.requestMs=Math.round(performance.now()-requestAt)}
+      if(!result?.ok)throw new Error("云端未确认保存，请先检查最新数据");
+      lastCloudWriteAt=nowText();
+      if(!applySavedRecord(result,collection,result[resultField],key)){
+        try{await refreshState()}
+        catch{
+          syncLabel("已保存，最新数据读取失败");
+          return {...result,refreshFailed:true};
+        }
+      }
+      syncLabel("已同步");
+      return result;
+    }catch(error){
+      if(!stateDirty&&!syncBlockedByConflict)syncLabel(previousLabel);
+      throw error;
+    }finally{recordWritePending=false}
+  }
+  async function saveRecordEdit(path,options,successText){
+    if(recordWritePending)return;
+    const button=$(".modal-foot .btn.primary");
+    const form=$(".modal-body");
+    const label=button?.textContent;
+    if(button){button.disabled=true;button.textContent="正在保存…"}
+    if(form)form.inert=true;
+    try{
+      const result=await saveCloudRecord(path,options);
+      if(button?.isConnected)closeModal();
+      render();
+      toast(result.refreshFailed?"云端已保存，请刷新数据查看最新结果":successText);
+    }catch(error){toast(error.message)}
+    finally{
+      if(button?.isConnected){button.disabled=false;button.textContent=label}
+      if(form)form.inert=false;
+    }
+  }
   async function pollCloudState(){
-    if(document.hidden||!session.user||syncTimer||stateDirty||stateWritePromise||syncBlockedByConflict)return;
+    if(document.hidden||!session.user||syncTimer||stateDirty||stateWritePromise||syncBlockedByConflict||recordWritePending)return;
     if(hasUnsavedFormFields()){syncLabel("编辑中，暂停云端检查");return}
+    const user=session.user,readVersion=lastCloudUpdate;
+    const superseded=()=>recordWritePending||session.user!==user||lastCloudUpdate!==readVersion||syncTimer||stateDirty||stateWritePromise;
     try{syncLabel("正在检查云端");const version=await api("/api/state/version");
+      if(superseded())return;
       if(!ContainerSyncPolicy.changed(version.updatedAt,lastCloudUpdate)){lastCloudReadAt=nowText();syncLabel("已同步");return}
-      const payload=await requestState();if(syncTimer||stateDirty||stateWritePromise)return;
+      const payload=await requestState();if(superseded())return;
       if(payload.user){session.user=payload.user;session.role=payload.user.role}
       if(payload.updatedAt&&payload.updatedAt!==lastCloudUpdate){const accounts=data.accounts||[];suppressCloudSave=true;
         data=migrate(payload.state||seed());data.accounts=accounts;lastCloudUpdate=payload.updatedAt;
         lastSyncedSerialized=JSON.stringify(sharedState());lastSyncedState=JSON.parse(lastSyncedSerialized);saveLocal();suppressCloudSave=false;renderShell();render();toast("已同步最新预约数据")}
       lastCloudReadAt=nowText();syncLabel("已同步");
-    }catch{if(!stateDirty&&!stateWritePromise&&!syncBlockedByConflict)syncLabel("云端读取失败，数据可能不是最新")}
+    }catch{if(!superseded()&&!syncBlockedByConflict)syncLabel("云端读取失败，数据可能不是最新")}
     finally{suppressCloudSave=false}
   }
   async function prepareSyncConflict(){
@@ -162,13 +228,13 @@
     }catch(error){toast(error.message)}
     finally{suppressCloudSave=false;if(button?.isConnected)button.disabled=false}
   }
-  async function retryCloudSync(){if(syncBlockedByConflict){try{await prepareSyncConflict()}catch(error){syncLabel("数据冲突，云端读取失败");toast(error.message)}return}if(syncTimer||stateDirty||stateWritePromise){try{await flushBusinessData()}catch(error){toast(error.message)}return}if(hasUnsavedFormFields())return toast("请先保存或关闭正在编辑的内容，再刷新云端数据");try{await refreshState();renderShell();render()}catch(error){toast(error.message)}}
+  async function retryCloudSync(){if(recordWritePending)return toast("请等待当前云端保存完成");if(syncBlockedByConflict){try{await prepareSyncConflict()}catch(error){syncLabel("数据冲突，云端读取失败");toast(error.message)}return}if(syncTimer||stateDirty||stateWritePromise){try{await flushBusinessData()}catch(error){toast(error.message)}return}if(hasUnsavedFormFields())return toast("请先保存或关闭正在编辑的内容，再刷新云端数据");try{await refreshState();renderShell();render()}catch(error){toast(error.message)}}
   function stopCloudPolling(){clearInterval(cloudPollTimer);cloudPollTimer=null}
   function startCloudPolling(){stopCloudPolling();if(!session.user||document.hidden)return;cloudPollTimer=setInterval(pollCloudState,CLOUD_POLL_INTERVAL)}
   function handleVisibilityChange(){if(document.hidden){stopCloudPolling();return}checkAppVersion();if(session.user){pollCloudState();startCloudPolling()}}
   function reloadForVersion(){location.replace(cleanDocumentUrl({home:true}))}
   function hasUnsavedFormFields(){for(const field of editedFields)if(!field.isConnected)editedFields.delete(field);return editedFields.size>0}
-  function hasUnsavedWork(){return !!(stateDirty||syncTimer||stateWritePromise||syncBlockedByConflict||activeCloudWrites>0||hasUnsavedFormFields())}
+  function hasUnsavedWork(){return !!(stateDirty||syncTimer||stateWritePromise||syncBlockedByConflict||recordWritePending||activeCloudWrites>0||hasUnsavedFormFields())}
   function showUpdatePrompt(version){
     if(updatePromptVisible)return;updatePromptVisible=true;deferredUpdateVersion="";let seconds=30;
     const layer=document.createElement("div");layer.id="app-update-layer";layer.className="app-update-layer";
@@ -208,6 +274,7 @@
   let modalReturnFocus=null,drawerReturnFocus=null;
   function returnDialogFocus(element){if(element?.isConnected)element.focus({preventScroll:true})}
   function closeModal(){
+    if(recordWritePending)return;
     const el=$("#modal");if(el.classList.contains("is-hidden"))return;
     el.classList.add("is-hidden");el.innerHTML="";
     returnDialogFocus(modalReturnFocus);modalReturnFocus=null;
@@ -272,6 +339,7 @@
     finally{if(button){button.disabled=false;button.removeAttribute("aria-busy");button.textContent="登录工作台"}}
   }
   async function logout(){
+    if(recordWritePending)return toast("请等待当前云端保存完成");
     if(stateDirty||stateWritePromise||syncBlockedByConflict){try{await flushBusinessData()}catch(error){toast(`仍有未同步的修改：${error.message}`);if(syncBlockedByConflict)showSyncConflict();return}}
     try{await api("/api/auth/logout",{method:"POST",body:"{}"})}catch{}
     stopCloudPolling();clearContainerSelection();editedFields.clear();try{localStorage.removeItem(cacheKey());localStorage.removeItem(LEGACY_STORAGE_KEY)}catch{}session.role=null;session.user=null;session.token="";sessionStorage.removeItem("container-session-token");data=seed();showLogin();
@@ -424,8 +492,27 @@
 
   function renderCustomers(){const paged=paginateRows("customers",data.customers);setHeader("客户管理","由客服维护客户主数据，已有业务记录的客户通过停用管理",`<button class="btn primary" onclick="App.openCustomer()">＋ 新增客户</button>`);$("#view").innerHTML=`<section class="panel"><div class="table-wrap"><table class="data-table"><thead><tr><th>客户代码</th><th>客户名称</th><th>联系人</th><th>电话</th><th>默认每日上限</th><th>状态</th><th>操作</th></tr></thead><tbody>${paged.rows.map(c=>`<tr><td><b>${esc(c.code)}</b></td><td>${esc(c.name)}</td><td>${esc(c.contact||"—")}</td><td>${esc(c.phone||"—")}</td><td>${c.defaultDailyMax||"—"} 柜</td><td>${c.active?'<span class="badge ok">启用</span>':'<span class="badge neutral">停用</span>'}</td><td><div class="row-actions"><button class="btn small" onclick="App.openCustomer('${c.code}')">编辑</button><button class="btn small ${c.active?"danger":""}" onclick="App.toggleCustomer('${c.code}')">${c.active?"停用":"启用"}</button></div></td></tr>`).join("")}</tbody></table></div>${paged.footer}</section>`}
   function openCustomer(code=""){const c=customer(code)||{};const body=`<div class="form-grid"><div class="field"><label>客户代码 *</label><input id="master-code" class="input" value="${esc(c.code||"")}" ${code?"disabled":""} placeholder="例如 ALP-001"></div><div class="field"><label>客户名称 *</label><input id="master-name" class="input" value="${esc(c.name||"")}"></div><div class="field"><label>联系人</label><input id="master-contact" class="input" value="${esc(c.contact||"")}"></div><div class="field"><label>联系电话</label><input id="master-phone" class="input" value="${esc(c.phone||"")}"></div><div class="field"><label>默认单日最大预约量 *</label><input id="master-limit" class="input" type="number" min="1" value="${c.defaultDailyMax||6}"></div><div class="field wide"><label>备注</label><textarea id="master-note" class="textarea">${esc(c.note||"")}</textarea></div></div>`;openModal(code?"编辑客户":"新增客户",body,`<button class="btn" onclick="App.closeModal()">取消</button><button class="btn primary" onclick="App.saveCustomer('${esc(code)}')">保存</button>`)}
-  function saveCustomer(oldCode=""){const code=val("#master-code").toUpperCase(),name=val("#master-name"),limit=Number(val("#master-limit"));if(!code)return fieldError("#master-code","请填写客户代码");if(!name)return fieldError("#master-name","请填写客户名称");if(limit<1)return fieldError("#master-limit","每日最大预约量至少为 1");if(!oldCode&&customer(code))return fieldError("#master-code","客户代码已存在");const target=customer(oldCode);const obj={code,name,contact:val("#master-contact"),phone:val("#master-phone"),defaultDailyMax:limit,note:val("#master-note"),active:target?.active??true};target?Object.assign(target,obj):data.customers.push(obj);log(oldCode?"编辑客户":"新增客户",code);save();closeModal();toast("客户资料已保存");render()}
-  function toggleCustomer(code){const c=customer(code);c.active=!c.active;log(c.active?"启用客户":"停用客户",code);save();toast(c.active?"客户已启用":"客户已停用，历史数据保留");render()}
+  function saveCustomer(oldCode=""){
+    const code=oldCode||val("#master-code").toUpperCase();
+    const name=val("#master-name"),limit=Number(val("#master-limit"));
+    if(!code)return fieldError("#master-code","请填写客户代码");
+    if(!name)return fieldError("#master-name","请填写客户名称");
+    if(!Number.isSafeInteger(limit)||limit<1)return fieldError("#master-limit","每日最大预约量至少为 1，且必须为整数");
+    if(!oldCode&&customer(code))return fieldError("#master-code","客户代码已存在");
+    const changes={name,contact:val("#master-contact"),phone:val("#master-phone"),defaultDailyMax:limit,note:val("#master-note")};
+    const current=oldCode?customer(oldCode):null;
+    if(current)for(const field of Object.keys(changes)){
+      if((current[field]??"")===changes[field])delete changes[field];
+    }
+    const path=oldCode?`/api/customers/${encodeURIComponent(oldCode)}`:"/api/customers";
+    return saveRecordEdit(path,{method:oldCode?"PATCH":"POST",payload:oldCode?{changes}:{code,changes},collection:"customers",key:"code"},"客户资料已保存");
+  }
+  function toggleCustomer(code){
+    const current=customer(code);
+    if(!current)return;
+    const active=!current.active;
+    return saveRecordEdit(`/api/customers/${encodeURIComponent(code)}`,{payload:{changes:{active}},collection:"customers",key:"code"},active?"客户已启用":"客户已停用，历史数据保留");
+  }
   function renderWarehouses(){const rows=isIT()?data.warehouses:data.warehouses.filter(w=>canAccessWarehouse(w.id)),paged=paginateRows("warehouses",rows);setHeader("仓库管理","由获授权账号维护仓库主数据，仓库可停用但不会删除历史记录",canCreateWarehouse()?`<button class="btn primary" onclick="App.openWarehouse()">＋ 新增仓库</button>`:"");$("#view").innerHTML=`<section class="panel">${canCreateWarehouse()?"":'<div class="panel-body"><div class="notice"><strong>只读权限</strong>当前账号没有新增仓库权限，如需创建请联系后台 IT 开通。</div></div>'}<div class="table-wrap"><table class="data-table"><thead><tr><th>仓库代码</th><th>仓库名称</th><th>地址</th><th>联系人</th><th>默认日总量</th><th>状态</th><th>操作</th></tr></thead><tbody>${paged.rows.map(w=>`<tr><td><b>${esc(w.id)}</b></td><td>${esc(w.name)}</td><td>${esc(w.address||"—")}</td><td>${esc(w.contact||"—")}<span class="sub">${esc(w.phone||"")}</span></td><td>${w.defaultDailyTotal||"—"} 柜</td><td>${w.active?'<span class="badge ok">启用</span>':'<span class="badge neutral">停用</span>'}</td><td><div class="row-actions"><button class="btn small" onclick="App.openWarehouse('${w.id}')">编辑</button><button class="btn small ${w.active?"danger":""}" onclick="App.toggleWarehouse('${w.id}')">${w.active?"停用":"启用"}</button></div></td></tr>`).join("")}</tbody></table></div>${paged.footer}</section>`}
   function openWarehouse(id=""){if(!id&&!canCreateWarehouse())return toast("当前账号没有新增仓库权限");const w=warehouse(id)||{};const body=`<div class="form-grid"><div class="field"><label>仓库代码 *</label><input id="master-code" class="input" value="${esc(w.id||"")}" ${id?"disabled":""} placeholder="例如 WH04"></div><div class="field"><label>仓库名称 *</label><input id="master-name" class="input" value="${esc(w.name||"")}"></div><div class="field wide"><label>地址</label><input id="master-address" class="input" value="${esc(w.address||"")}"></div><div class="field"><label>联系人</label><input id="master-contact" class="input" value="${esc(w.contact||"")}"></div><div class="field"><label>联系电话</label><input id="master-phone" class="input" value="${esc(w.phone||"")}"></div><div class="field"><label>默认单日总预约量 *</label><input id="master-limit" class="input" type="number" min="1" value="${w.defaultDailyTotal||20}"></div><div class="field wide"><label>备注</label><textarea id="master-note" class="textarea">${esc(w.note||"")}</textarea></div></div>`;openModal(id?"编辑仓库":"新增仓库",body,`<button class="btn" onclick="App.closeModal()">取消</button><button class="btn primary" onclick="App.saveWarehouse('${esc(id)}')">保存</button>`)}
   function saveWarehouse(oldId=""){if(!oldId&&!canCreateWarehouse())return toast("当前账号没有新增仓库权限");const id=val("#master-code").toUpperCase(),name=val("#master-name"),limit=Number(val("#master-limit"));if(!id)return fieldError("#master-code","请填写仓库代码");if(!name)return fieldError("#master-name","请填写仓库名称");if(limit<1)return fieldError("#master-limit","单日总预约量至少为 1");if(!oldId&&warehouse(id))return fieldError("#master-code","仓库代码已存在");const target=warehouse(oldId),obj={id,name,address:val("#master-address"),contact:val("#master-contact"),phone:val("#master-phone"),defaultDailyTotal:limit,note:val("#master-note"),active:target?.active??true};target?Object.assign(target,obj):data.warehouses.push(obj);log(oldId?"编辑仓库":"新增仓库",id);save();closeModal();toast("仓库资料已保存");render()}
@@ -444,7 +531,15 @@
   function renderSlots(){setHeader("Slot 配置","按日期查看配置；时间点不可修改，接柜数量可在详情中调整",`<button class="btn primary" onclick="App.openAddSlot()">＋ 批量配置 Slot</button>`);const wid=session.filters.warehouse==="all"?data.warehouses.find(x=>x.active)?.id:session.filters.warehouse,dateFilter=session.filters.slotDate||"",today=plusDays(0),dates=[...new Set(data.slots.filter(s=>s.warehouse===wid&&!s.superOnly&&(dateFilter?s.date===dateFilter:s.date>=today)).map(s=>s.date))].sort().slice(0,80),rows=dates.map(date=>({date,slots:slotDayRows(wid,date)})),paged=paginateRows("slots",rows);$("#view").innerHTML=`<section class="panel"><div class="toolbar"><select class="select" onchange="App.setFilter('warehouse',this.value)">${options(data.warehouses.filter(x=>x.active).map(x=>({value:x.id,label:x.name})),wid)}</select><div class="slot-date-filter"><input class="input" type="date" value="${esc(dateFilter)}" onchange="App.setFilter('slotDate',this.value)" aria-label="筛选配置日期">${dateFilter?'<button class="btn" onclick="App.setFilter(\'slotDate\',\'\')">清除日期</button>':""}</div><span class="notice"><strong>覆盖规则</strong>同仓库同日期可用新增配置整日覆盖；当天已有预约时禁止覆盖。</span></div>${rows.length?`<div class="table-wrap"><table class="data-table"><thead><tr><th>日期</th><th>时间点</th><th>时间点容量合计</th><th>当日总量</th><th>已占用</th><th>当日剩余 / 超额</th><th>状态</th><th>操作</th></tr></thead><tbody>${paged.rows.map(({date,slots})=>{const used=dailyCount(wid,date),cap=dailyCap(wid,date),rem=cap-used,activeCapacity=slots.filter(s=>s.active).reduce((sum,s)=>sum+Number(s.capacity||0),0);return `<tr><td><b>${cnDateLong(date)}</b></td><td>${slots.length} 个</td><td>${activeCapacity}</td><td>${cap}</td><td>${used}</td><td>${rem>=0?`剩余 ${rem}`:`超额 ${Math.abs(rem)}`}</td><td>${daySlotBadge(wid,date,slots)}</td><td><button class="btn small" onclick="App.openSlotDay('${wid}','${date}')">详情</button></td></tr>`}).join("")}</tbody></table></div>`:`<div class="empty"><strong>${dateFilter?"该日期没有 Slot 配置":"暂无未来 Slot 配置"}</strong>${dateFilter?"可以通过批量配置为该日期新增配置。":"请点击右上角批量配置 Slot。"}</div>`}${paged.footer}</section>`}
   function openSlotDay(wid,date){const slots=slotDayRows(wid,date),used=dailyCount(wid,date),cap=dailyCap(wid,date),rem=cap-used,limitPrefix=`${wid}|${date}|`,limits=Object.entries(data.dailyLimits).filter(([key])=>key.startsWith(limitPrefix)).map(([key,value])=>{const code=key.slice(limitPrefix.length);return `${esc(code)} · ${esc(customer(code)?.name||"未知客户")}：${value} 柜`});const canEdit=session.role==="ops"||session.role==="it";const body=`<div class="detail-grid"><div class="detail"><span>仓库</span><strong>${esc(warehouse(wid)?.name)}</strong></div><div class="detail"><span>配置日期</span><strong>${cnDateLong(date)}</strong></div><div class="detail"><span>当日总量</span><strong>${cap} 柜</strong></div><div class="detail"><span>已占用 / 剩余</span><strong>${used} / ${rem>=0?rem:`超额 ${Math.abs(rem)}`}</strong></div><div class="detail"><span>客户单日限制</span><strong>${limits.length?limits.join("；"):"使用客户默认上限"}</strong></div><div class="detail"><span>配置规则</span><strong>时间点只读；可按时间点调整接柜数量。当天有预约时不能停用。</strong></div></div><div class="table-wrap" style="margin-top:18px"><table class="data-table"><thead><tr><th>时间点（只读）</th><th>接柜数量</th><th>已占用</th><th>剩余 / 超额</th><th>状态</th>${canEdit?"<th>操作</th>":""}</tr></thead><tbody>${slots.map(s=>{const slotUsed=bookingCount(s.id),slotRem=remaining(s),actions=canEdit?`<td><div class="row-actions"><button class="btn small" onclick="App.openSlotQuantity('${s.id}')">修改数量</button><button class="btn small ${s.active?"danger":"primary"}" onclick="App.toggleSlotActive('${s.id}')">${s.active?"停用":"启用"}</button></div></td>`:"";return `<tr><td><b>${s.time}</b></td><td>${s.capacity}</td><td>${slotUsed}</td><td>${slotRem>=0?`剩余 ${slotRem}`:`超额 ${Math.abs(slotRem)}`}</td><td>${slotBadge(s)}</td>${actions}</tr>`}).join("")}</tbody></table></div>`;openModal(`${cnDateLong(date)} · Slot 详情`,body,`<button class="btn" onclick="App.closeModal()">关闭</button>`,true)}
   function openSlotQuantity(id){const s=slot(id);if(!s)return toast("Slot 不存在");if(!hasRole("ops"))return toast("只有运营或后台 IT 可以修改 Slot 数量");const used=bookingCount(id);const body=`<div class="notice"><strong>${cnDateLong(s.date)} · ${s.time}</strong> 时间点不可修改，当前已占用 ${used} 柜。${used>0?`新接柜数量必须大于 ${used}；`:"未占用时可设为 0；"}当日总预约量仍独立限制预约。</div><div class="field" style="margin-top:18px"><label for="slot-quantity">接柜数量 *</label><input id="slot-quantity" class="input" type="number" min="${used>0?used+1:0}" step="1" value="${s.capacity}"></div>`;openModal("修改 Slot 接柜数量",body,`<button class="btn" onclick="App.closeModal()">取消</button><button class="btn primary" onclick="App.saveSlotQuantity('${id}')">保存修改</button>`)}
-  function saveSlotQuantity(id){const s=slot(id),raw=String(val("#slot-quantity")??"").trim(),value=Number(raw);if(!s)return toast("Slot 不存在");if(!hasRole("ops"))return toast("只有运营或后台 IT 可以修改 Slot 数量");if(!raw||!Number.isInteger(value)||value<0)return fieldError("#slot-quantity","接柜数量必须是大于或等于 0 的整数");const used=bookingCount(id);if(used>0&&value<=used)return fieldError("#slot-quantity",`修改失败：接柜数量必须大于已占用数量 ${used}`);s.capacity=value;log("修改 Slot 接柜数量",`${s.warehouse} · ${s.date} · ${s.time} · ${used}/${value}`);save();closeModal();toast("Slot 接柜数量已更新");render()}
+  function saveSlotQuantity(id){
+    const current=slot(id),raw=String(val("#slot-quantity")??"").trim(),capacity=Number(raw);
+    if(!current)return toast("Slot 不存在");
+    if(!hasRole("ops"))return toast("只有运营或后台 IT 可以修改 Slot 数量");
+    if(!raw||!Number.isSafeInteger(capacity)||capacity<0)return fieldError("#slot-quantity","接柜数量必须是大于或等于 0 的整数");
+    const used=bookingCount(id);
+    if(used>0&&capacity<=used)return fieldError("#slot-quantity",`修改失败：接柜数量必须大于已占用数量 ${used}`);
+    return saveRecordEdit(`/api/slots/${encodeURIComponent(id)}/capacity`,{payload:{changes:{capacity}},collection:"slots"},"Slot 接柜数量已更新");
+  }
   function toggleSlotActive(id){const s=slot(id);if(!s)return toast("Slot 不存在");if(!hasRole("ops"))return toast("只有运营或后台 IT 可以停用 Slot");const dayUsed=dailyCount(s.warehouse,s.date);if(s.active&&dayUsed>0)return toast(`停用失败：${cnDateLong(s.date)} 当天已有 ${dayUsed} 个预约，不能停用任何 Slot`);if(!s.active){const daySlots=slotDayRows(s.warehouse,s.date),activeTotal=daySlots.filter(x=>x.active&&x.id!==id).reduce((sum,x)=>sum+Number(x.capacity||0),0);if(activeTotal+Number(s.capacity||0)>dailyCap(s.warehouse,s.date))return toast(`启用失败：启用后时间点容量合计 ${activeTotal+Number(s.capacity||0)} 超过当日总预约量 ${dailyCap(s.warehouse,s.date)}`)}s.active=!s.active;log(s.active?"启用 Slot":"停用 Slot",`${s.warehouse} · ${s.date} · ${s.time}`);save();closeModal();toast(s.active?"Slot 已启用":"Slot 已停用");render()}
   function renderSuperView(){setHeader("超级预约","不受 Slot 时间、日总量和客户限额约束，仅限授权运营或 IT",`<button class="btn primary" onclick="App.openSuperBooking()">⚡ 创建超级预约</button>`);$("#view").innerHTML=`<section class="panel"><div class="panel-body"><div class="notice warn"><strong>高权限操作</strong>超级预约直接进入仓库日历；每次必须选择货柜并填写原因，操作会记录日志。</div></div>${bookingTable(data.bookings.filter(b=>b.super),false,"super")}</section>`}
 
@@ -624,9 +719,32 @@
   function openAddContainer(){const body=`<div class="form-grid"><div class="field"><label>客户代码 *</label><select id="c-customer" class="select">${options(data.customers.filter(x=>x.active).map(x=>({value:x.code,label:`${x.code} · ${x.name}`})))}</select></div><div class="field"><label>仓库 *</label><select id="c-warehouse" class="select">${options(data.warehouses.filter(x=>x.active).map(x=>({value:x.id,label:x.name})))}</select></div><div class="field"><label>柜号 *</label><input id="c-number" class="input" placeholder="例如 MSCU-728194"></div><div class="field"><label>货柜尺寸 *</label><select id="c-size" class="select"><option value="20">20 尺</option><option value="40">40 尺</option><option value="45">45 尺</option></select></div><div class="field wide"><label>参考号 *</label><input id="c-ref" class="input" placeholder="客户参考号"></div><div class="field"><label>SKU 数量 *</label><input id="c-sku" class="input" type="number" min="1"></div><div class="field"><label>件数 *</label><input id="c-pieces" class="input" type="number" min="1"></div></div>`;openModal("新增货柜",body,`<button class="btn" onclick="App.closeModal()">取消</button><button id="container-submit" class="btn primary" onclick="App.addContainer()">保存货柜</button>`)}
   const normalizeContainerNumber=value=>String(value||"").trim().toUpperCase();
   const containerNumberExists=number=>data.containers.some(c=>!c.cancelled&&normalizeContainerNumber(c.number)===normalizeContainerNumber(number));
-  async function addContainer(){const number=normalizeContainerNumber(val("#c-number")),size=val("#c-size"),reference=val("#c-ref"),sku=Number(val("#c-sku")),pieces=Number(val("#c-pieces")),customerCode=val("#c-customer"),warehouseCode=val("#c-warehouse"),button=$("#container-submit");if(!customerCode||!customer(customerCode)?.active)return fieldError("#c-customer","请先选择启用的客户");if(!warehouseCode||!warehouse(warehouseCode)?.active)return fieldError("#c-warehouse","请先选择启用的仓库");if(!number)return fieldError("#c-number","请填写柜号");if(containerNumberExists(number))return fieldError("#c-number",`柜号 ${number} 已存在，不能重复创建`);if(!reference)return fieldError("#c-ref","请填写参考号");if(!Number.isInteger(sku)||sku<1)return fieldError("#c-sku","SKU 数量必须为大于 0 的整数");if(!Number.isInteger(pieces)||pieces<1)return fieldError("#c-pieces","件数必须为大于 0 的整数");if(button){button.disabled=true;button.textContent="正在同步…"}try{await flushBusinessData();const result=await api("/api/containers",{method:"POST",body:JSON.stringify({number,size,reference,sku,pieces,customer:customerCode,warehouse:warehouseCode})});if(result.container&&!data.containers.some(item=>item.id===result.container.id))data.containers.push(result.container);lastCloudUpdate=result.updatedAt||lastCloudUpdate;saveLocal();closeModal();toast("货柜已保存并同步到云端");render()}catch(error){toast(`创建失败：${error.message}`);if(button){button.disabled=false;button.textContent="重新提交"}}}
+  function addContainer(){
+    const number=normalizeContainerNumber(val("#c-number")),size=val("#c-size"),reference=val("#c-ref");
+    const sku=Number(val("#c-sku")),pieces=Number(val("#c-pieces"));
+    const customerCode=val("#c-customer"),warehouseCode=val("#c-warehouse");
+    if(!customerCode||!customer(customerCode)?.active)return fieldError("#c-customer","请先选择启用的客户");
+    if(!warehouseCode||!warehouse(warehouseCode)?.active)return fieldError("#c-warehouse","请先选择启用的仓库");
+    if(!number)return fieldError("#c-number","请填写柜号");
+    if(containerNumberExists(number))return fieldError("#c-number",`柜号 ${number} 已存在，不能重复创建`);
+    if(!reference)return fieldError("#c-ref","请填写参考号");
+    if(!Number.isInteger(sku)||sku<1)return fieldError("#c-sku","SKU 数量必须为大于 0 的整数");
+    if(!Number.isInteger(pieces)||pieces<1)return fieldError("#c-pieces","件数必须为大于 0 的整数");
+    const payload={number,size,reference,sku,pieces,customer:customerCode,warehouse:warehouseCode};
+    return saveRecordEdit("/api/containers",{method:"POST",payload,collection:"containers",resultField:"container"},"货柜已保存并同步到云端");
+  }
   function openEditContainer(id){if(session.role!=="service"&&session.role!=="it"){toast("只有客服可以修改货柜数量");return}const c=container(id);if(!c||c.cancelled)return toast("货柜不存在或已取消");const body=`<div class="notice"><strong>${esc(c.number)}</strong>创建后柜号、客户、仓库、尺寸和参考号不可修改，仅可调整 SKU 数量与件数。</div><div class="form-grid" style="margin-top:18px"><div class="field"><label>SKU 数量 *</label><input id="edit-container-sku" class="input" type="number" min="1" value="${c.sku}"></div><div class="field"><label>件数 *</label><input id="edit-container-pieces" class="input" type="number" min="1" value="${c.pieces}"></div></div>`;openModal("修改货柜数量",body,`<button class="btn" onclick="App.closeModal()">取消</button><button class="btn primary" onclick="App.saveContainerQuantity('${id}')">保存修改</button>`)}
-  function saveContainerQuantity(id){if(session.role!=="service"&&session.role!=="it")return toast("只有客服可以修改货柜数量");const c=container(id),sku=Number(val("#edit-container-sku")),pieces=Number(val("#edit-container-pieces"));if(!Number.isInteger(sku)||sku<1)return fieldError("#edit-container-sku","SKU 数量必须是大于 0 的整数");if(!Number.isInteger(pieces)||pieces<1)return fieldError("#edit-container-pieces","件数必须是大于 0 的整数");c.sku=sku;c.pieces=pieces;log("修改货柜数量",`${c.number} · SKU ${sku} · 件数 ${pieces}`);save();closeModal();toast("货柜 SKU 数量和件数已更新");render()}
+  function saveContainerQuantity(id){
+    if(!hasRole("service"))return toast("只有客服可以修改货柜数量");
+    const current=container(id),sku=Number(val("#edit-container-sku")),pieces=Number(val("#edit-container-pieces"));
+    if(!current||current.cancelled)return toast("货柜不存在或已作废");
+    if(!Number.isSafeInteger(sku)||sku<1)return fieldError("#edit-container-sku","SKU 数量必须是大于 0 的整数");
+    if(!Number.isSafeInteger(pieces)||pieces<1)return fieldError("#edit-container-pieces","件数必须是大于 0 的整数");
+    const changes={};
+    if(current.sku!==sku)changes.sku=sku;
+    if(current.pieces!==pieces)changes.pieces=pieces;
+    return saveRecordEdit(`/api/containers/${encodeURIComponent(id)}/quantity`,{payload:{changes},collection:"containers"},"货柜 SKU 数量和件数已更新");
+  }
   function openMoveContainer(id){if(!hasRole("service"))return toast("只有客服可以切换未预约货柜的仓库");const c=container(id);if(!c||c.cancelled)return toast("货柜不存在或已作废");if(!canAccessWarehouse(c.warehouse))return toast("当前账号没有该货柜所属仓库的权限");if(bookingForContainer(id))return toast("该货柜已有有效预约，不能切换仓库");const targets=accessibleWarehouses().filter(w=>w.active&&w.id!==c.warehouse);if(!targets.length)return toast("当前账号没有其他可切换的启用仓库");const body=`<div class="notice"><strong>${esc(c.number)}</strong>仅修改该未预约货柜的所属仓库，客户、柜号、尺寸、参考号及数量保持不变。</div><div class="form-grid" style="margin-top:18px"><div class="field"><label>当前仓库</label><input class="input" value="${esc(warehouse(c.warehouse)?.name||c.warehouse)}" disabled></div><div class="field"><label>目标仓库 *</label><select id="move-container-warehouse" class="select">${options(targets.map(w=>({value:w.id,label:`${w.id} · ${w.name}`})))}</select></div></div>`;openModal("切换货柜仓库",body,`<button class="btn" onclick="App.closeModal()">取消</button><button id="move-container-submit" class="btn primary" onclick="App.moveContainerWarehouse('${id}')">确认切换</button>`)}
   async function moveContainerWarehouse(id){if(!hasRole("service"))return toast("只有客服可以切换未预约货柜的仓库");const c=container(id),targetWarehouse=val("#move-container-warehouse"),button=$("#move-container-submit");if(!c||c.cancelled)return toast("货柜不存在或已作废");if(bookingForContainer(id))return toast("该货柜已有有效预约，不能切换仓库");if(!targetWarehouse)return fieldError("#move-container-warehouse","请选择目标仓库");if(targetWarehouse===c.warehouse)return fieldError("#move-container-warehouse","目标仓库不能与当前仓库相同");const target=warehouse(targetWarehouse);if(!target?.active||!canAccessWarehouse(targetWarehouse))return fieldError("#move-container-warehouse","目标仓库未启用或当前账号没有权限");if(button){button.disabled=true;button.textContent="正在切换…"}try{await flushBusinessData();await api(`/api/containers/${encodeURIComponent(id)}/warehouse`,{method:"PATCH",body:JSON.stringify({warehouseId:targetWarehouse})});await refreshState();closeModal();toast(`货柜 ${c.number} 已切换至 ${target.name}`);render()}catch(error){toast(error.message);if(button){button.disabled=false;button.textContent="确认切换"}}}
   function cancelContainer(id){if(session.role!=="service"&&session.role!=="it")return toast("只有客服可以作废未预约货柜");const c=container(id);if(!c||c.cancelled)return;if(bookingForContainer(id)){toast("该货柜已有有效预约，不能作废货柜；如需释放 Slot，请使用“取消预约”");return}if(!confirm(`这是“作废货柜”，不是“取消预约”。确认作废货柜 ${c.number} 吗？作废后货柜将不再显示；该柜号可用于重新创建新的货柜记录。`))return;c.cancelled=true;c.cancelledAt=nowText();c.cancelledBy=session.user.name;log("作废未预约货柜",c.number);save();toast("未预约货柜已作废");render()}
@@ -703,10 +821,55 @@
   submitWorkflowAction=async function(id,key){if(!canOperateWarehouse())return toast("当前账号没有仓库操作权限");const config=workflowActions[key],b=data.bookings.find(x=>x.id===id),recordedAt=val("#workflow-time"),parsed=parseRecordedDateTime(recordedAt);if(!config||!b)return toast("预约记录不存在");if(!parsed)return fieldError("#workflow-time",`请选择有效的${config.title}日期和时间`);if(config.previous){const previous=parseRecordedDateTime(b[config.previous]);if(!previous)return fieldError("#workflow-time","上一步作业时间不存在，请先完成上一步操作");if(parsed.sortValue<previous.sortValue)return fieldError("#workflow-time",`${config.title}时间不能早于上一步作业时间`)}const button=$(".modal-foot .btn.primary");if(button){button.disabled=true;button.textContent="正在保存…"}try{const requestBody={recordedAt};if(key==="completed")requestBody.note=val("#workflow-note");await api(`/api/warehouse/bookings/${encodeURIComponent(id)}/${config.endpoint}`,{method:"PATCH",body:JSON.stringify(requestBody)});await refreshState();closeModal();toast(`${config.title}时间已记录`);render()}catch(error){toast(error.message);if(button){button.disabled=false;button.textContent=`确认${config.title}`}}};
 
   function showWorkflowError(message){let box=$("#workflow-error");if(!box){box=document.createElement("div");box.id="workflow-error";box.className="notice warn";box.style.marginTop="16px";$(".modal-body")?.appendChild(box)}box.textContent=message;toast(message)}
-  submitWorkflowAction=async function(id,key){if(!canOperateWarehouse())return showWorkflowError("当前账号没有仓库操作权限");const config=workflowActions[key],b=data.bookings.find(x=>x.id===id),recordedAt=val("#workflow-time"),parsed=parseRecordedDateTime(recordedAt);if(!config||!b)return showWorkflowError("预约记录不存在，请刷新页面后重试");if(!parsed)return fieldError("#workflow-time",`请选择有效的${config.title}日期和时间`);if(config.previous){const previous=parseRecordedDateTime(b[config.previous]);if(!previous)return fieldError("#workflow-time","上一步作业时间不存在，请先完成上一步操作");if(parsed.sortValue<previous.sortValue)return fieldError("#workflow-time",`${config.title}时间不能早于上一步作业时间`)}$("#workflow-error")?.remove();const button=$(".modal-foot .btn.primary"),controller=new AbortController(),timeoutId=setTimeout(()=>controller.abort(),20000);if(button){button.disabled=true;button.textContent="正在提交到云端…"}try{const requestBody={recordedAt};if(key==="completed")requestBody.note=val("#workflow-note");const result=await api(`/api/warehouse/bookings/${encodeURIComponent(id)}/${config.endpoint}`,{method:"PATCH",signal:controller.signal,body:JSON.stringify(requestBody)});await refreshState();const updated=data.bookings.find(item=>item.id===id);if(!updated?.[config.timeField])throw new Error("云端未返回最新作业记录，请刷新页面后重试");closeModal();toast(result.alreadyRecorded?`${config.title}已经登记，页面已同步`:`${config.title}时间已记录`);renderAfterWarehouseWorkflow(id)}catch(error){const message=error?.name==="AbortError"?"保存超时：云端响应较慢，请稍后重试；重复提交不会重复登记":`保存失败：${error.message||"云端服务暂时不可用"}`;showWorkflowError(message);if(button){button.disabled=false;button.textContent=`重新确认${config.title}`}}finally{clearTimeout(timeoutId)}};
+  submitWorkflowAction=async function(id,key){
+    if(recordWritePending)return;
+    if(!canOperateWarehouse())return showWorkflowError("当前账号没有仓库操作权限");
+    const config=workflowActions[key],booking=data.bookings.find(row=>row.id===id);
+    const recordedAt=val("#workflow-time"),parsed=parseRecordedDateTime(recordedAt);
+    if(!config||!booking)return showWorkflowError("预约记录不存在，请刷新页面后重试");
+    if(!parsed)return fieldError("#workflow-time",`请选择有效的${config.title}日期和时间`);
+    if(config.previous){
+      const previous=parseRecordedDateTime(booking[config.previous]);
+      if(!previous)return fieldError("#workflow-time","上一步作业时间不存在，请先完成上一步操作");
+      if(parsed.sortValue<previous.sortValue)return fieldError("#workflow-time",`${config.title}时间不能早于上一步作业时间`);
+    }
+    $("#workflow-error")?.remove();
+    const button=$("#workflow-submit"),form=$(".modal-body"),controller=new AbortController();
+    const timeout=setTimeout(()=>controller.abort(),20000);
+    if(button){button.disabled=true;button.textContent="正在提交到云端…"}
+    if(form)form.inert=true;
+    try{
+      const payload={recordedAt};
+      if(key==="completed")payload.note=val("#workflow-note");
+      const result=await saveCloudRecord(`/api/warehouse/bookings/${encodeURIComponent(id)}/${config.endpoint}`,{payload,collection:"bookings",resultField:"booking",signal:controller.signal});
+      closeModal();
+      renderAfterWarehouseWorkflow(id);
+      toast(result.refreshFailed?"作业已记录，请刷新数据查看最新状态":result.alreadyRecorded?`${config.title}已经登记，页面已同步`:`${config.title}时间已记录`);
+    }catch(error){
+      const message=error?.name==="AbortError"?"保存超时，请先刷新数据核对结果；重复提交不会重复登记":`保存失败：${error.message||"云端服务暂时不可用"}`;
+      showWorkflowError(message);
+      if(button){button.disabled=false;button.textContent=`重新确认${config.title}`}
+    }finally{
+      clearTimeout(timeout);
+      if(form)form.inert=false;
+    }
+  };
 
   function openCancelArrival(id){if(!canOperateWarehouse())return toast("当前账号没有仓库操作权限");const b=data.bookings.find(item=>item.id===id),c=b?container(b.containerId):null;if(!b||!c)return toast("预约记录不存在");if(b.status!=="arrived"||b.unloadStartedAt)return toast("只有已到仓且尚未开始卸柜的货柜可以取消到仓");const body=`<div class="notice warn"><strong>确认取消到仓？</strong>货柜 ${esc(c.number)} 将从“已到仓”退回“已预约”，到仓时间和到仓判定会被清除，但原预约和 Slot 保持不变。</div>`;openModal("取消到仓",body,`<button class="btn" onclick="App.closeModal()">返回</button><button id="cancel-arrival-submit" class="btn danger" onclick="App.cancelArrival('${id}')">确认取消到仓</button>`) }
-  async function cancelArrival(id){const button=$("#cancel-arrival-submit");if(button){button.disabled=true;button.textContent="正在提交…"}try{if(canEditSharedState())await flushBusinessData();await api(`/api/warehouse/bookings/${encodeURIComponent(id)}/cancel-arrival`,{method:"PATCH",body:JSON.stringify({expectedUpdatedAt:lastCloudUpdate})});await refreshState();closeModal();toast("已取消到仓，状态恢复为已预约");renderAfterWarehouseWorkflow(id)}catch(error){toast(error.message);if(button){button.disabled=false;button.textContent="重新确认取消"}}}
+  async function cancelArrival(id){
+    if(recordWritePending)return;
+    const button=$("#cancel-arrival-submit");
+    if(button){button.disabled=true;button.textContent="正在提交…"}
+    try{
+      const result=await saveCloudRecord(`/api/warehouse/bookings/${encodeURIComponent(id)}/cancel-arrival`,{collection:"bookings",resultField:"booking"});
+      closeModal();
+      renderAfterWarehouseWorkflow(id);
+      toast(result.refreshFailed?"云端已取消到仓，请刷新数据查看最新状态":"已取消到仓，状态恢复为已预约");
+    }catch(error){
+      toast(error.message);
+      if(button){button.disabled=false;button.textContent="重新确认取消"}
+    }
+  }
   const adminBookingForContainer=containerId=>{const rows=[...data.bookings].reverse().filter(item=>item.containerId===containerId);return rows.find(item=>activeStatuses.includes(item.status))||rows[0]};
   function adminDataRows(query=""){const keyword=String(query||"").trim().toUpperCase(),rows=data.containers.filter(c=>!c.cancelled&&(!keyword||[c.number,c.reference,c.customer,c.warehouse].some(value=>String(value||"").toUpperCase().includes(keyword)))),paged=paginateRows("data-admin",rows),footer=`<tr class="table-pagination-row"><td colspan="7">${paged.footer}</td></tr>`;if(!rows.length)return '<tr><td colspan="7"><div class="empty"><strong>没有匹配的数据</strong>请检查柜号、参考号、客户或仓库关键词。</div></td></tr>'+footer;return paged.rows.map(c=>{const b=adminBookingForContainer(c.id),s=b?slot(b.slotId):null;return `<tr><td><b>${esc(c.number)}</b><span class="sub">${esc(c.size)} 尺</span></td><td>${esc(c.reference)}</td><td>${esc(c.customer)}</td><td>${esc(warehouse(c.warehouse)?.name||c.warehouse)}</td><td>${c.sku} / ${c.pieces}</td><td>${b?badge(b.status,b.super):'<span class="badge neutral">待预约</span>'}<span class="sub">${s?`${esc(s.date)} ${esc(s.time)}`:"无预约时间"}</span></td><td><button class="btn small primary" onclick="App.openAdminDataEditor('${c.id}')">修改数据</button></td></tr>`}).join("")+footer}
   function adminAuditTable(){const allRows=data.adminAuditLogs||[],paged=paginateRows("admin-audit",allRows);if(!allRows.length)return '<div class="empty"><strong>暂无后台修改记录</strong>首次修改后会在这里展示审计记录。</div>'+paged.footer;return `<div class="table-wrap"><table class="data-table"><thead><tr><th>德国时间</th><th>货柜</th><th>操作人</th><th>原因</th><th>强制修改</th><th>操作</th></tr></thead><tbody>${paged.rows.map(row=>`<tr><td>${esc(row.time)}</td><td><b>${esc(row.containerNumber)}</b></td><td>${esc(row.user)}<span class="sub">${esc(row.account)}</span></td><td>${esc(row.reason)}</td><td>${row.force?'<span class="badge wait">是</span>':'<span class="badge neutral">否</span>'}</td><td><button class="btn small" onclick="App.openAdminAudit('${esc(row.id)}')">查看前后值</button></td></tr>`).join("")}</tbody></table></div>${paged.footer}`}

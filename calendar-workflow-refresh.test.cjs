@@ -88,63 +88,64 @@ test("calendar detail shows the next operation immediately for each saved status
   assert.doesNotMatch(drawer.innerHTML, /App\.open(?:Arrival|UnloadStart|Complete|DriverDeparture)/);
 });
 
+const workflowCode = source.slice(source.lastIndexOf("  submitWorkflowAction=async function("), source.indexOf("  function openCancelArrival("));
+
 test("four warehouse actions refresh the drawer only after cloud confirmation", async () => {
-  const code = source.split(/\r?\n/).filter((line) => line.startsWith("  submitWorkflowAction=async function(")).at(-1);
-  assert.ok(code);
   for(const key of ["arrived", "unloading", "completed", "departed"]){
     const events = [], button = { disabled: false, textContent: "" }, booking = { id: "BK-1" };
     const context = {
-      canOperateWarehouse: () => true,
+      canOperateWarehouse: () => true, recordWritePending: false,
       workflowActions: { [key]: { title: key, endpoint: key, timeField: key + "At" } },
       data: { bookings: [booking] },
       val: () => "2026-12-09T10:00",
       parseRecordedDateTime: () => ({ sortValue: 1 }),
-      $: (selector) => selector === ".modal-foot .btn.primary" ? button : null,
+      $: (selector) => selector === "#workflow-submit" ? button : null,
       AbortController,
       setTimeout,
       clearTimeout,
-      api: async () => { events.push("api"); return {}; },
-      refreshState: async () => { events.push("refresh"); booking[key + "At"] = "2026-12-09 10:00"; },
+      saveCloudRecord: async (path, options) => {
+        assert.equal(path, `/api/warehouse/bookings/BK-1/${key}`);
+        assert.equal(options.resultField, "booking");
+        events.push("accepted");
+        return {};
+      },
       closeModal: () => { events.push("close"); },
       toast: () => {},
       renderAfterWarehouseWorkflow: () => { events.push("render"); },
       showWorkflowError: (message) => { throw new Error(message); },
     };
-    runInNewContext(code, context);
+    runInNewContext(workflowCode, context);
     await context.submitWorkflowAction("BK-1", key);
-    assert.deepEqual(events, ["api", "refresh", "close", "render"], key);
+    assert.deepEqual(events, ["accepted", "close", "render"], key);
   }
 });
 
 test("failed warehouse save keeps the existing drawer and button state", async () => {
-  const code = source.split(/\r?\n/).filter((line) => line.startsWith("  submitWorkflowAction=async function(")).at(-1);
   const button = { disabled: false, textContent: "" }, events = [];
   const context = {
-    canOperateWarehouse: () => true,
+    canOperateWarehouse: () => true, recordWritePending: false,
     workflowActions: { arrived: { title: "登记到仓", endpoint: "arrived", timeField: "arrivedAt" } },
     data: { bookings: [{ id: "BK-1" }] },
     val: () => "2026-12-09T10:00",
     parseRecordedDateTime: () => ({ sortValue: 1 }),
-    $: (selector) => selector === ".modal-foot .btn.primary" ? button : null,
+    $: (selector) => selector === "#workflow-submit" ? button : null,
     AbortController,
     setTimeout,
     clearTimeout,
-    api: async () => { throw new Error("network unavailable"); },
-    refreshState: () => { events.push("refresh"); },
+    saveCloudRecord: async () => { throw new Error("network unavailable"); },
     closeModal: () => { events.push("close"); },
     renderAfterWarehouseWorkflow: () => { events.push("render"); },
     showWorkflowError: () => { events.push("error"); },
   };
-  runInNewContext(code, context);
+  runInNewContext(workflowCode, context);
   await context.submitWorkflowAction("BK-1", "arrived");
   assert.deepEqual(events, ["error"]);
   assert.equal(button.disabled, false);
 });
 
 test("accounts without warehouse operation role cannot submit a workflow action", async () => {
-  const code = source.split(/\r?\n/).filter((line) => line.startsWith("  submitWorkflowAction=async function(")).at(-1);
-  const errors = [], context = { canOperateWarehouse: () => false, showWorkflowError: (message) => { errors.push(message); } };
-  runInNewContext(code, context);
+  const errors = [], context = { recordWritePending: false, canOperateWarehouse: () => false, showWorkflowError: (message) => { errors.push(message); } };
+  runInNewContext(workflowCode, context);
   await context.submitWorkflowAction("BK-1", "arrived");
   assert.deepEqual(errors, ["当前账号没有仓库操作权限"]);
 });
@@ -165,13 +166,12 @@ test("calendar redraw preserves the page and calendar scroll positions", () => {
 });
 
 test("cancel arrival also refreshes the open detail after cloud confirmation", async () => {
-  const code = source.split(/\r?\n/).find((line) => line.startsWith("  async function cancelArrival("));
+  const code = section("  async function cancelArrival(", "  function openAdminDataEditor(");
   const button = { disabled: false, textContent: "" }, events = [];
   const context = {
     $: () => button,
-    canEditSharedState: () => false,
-    api: async () => { events.push("api"); },
-    refreshState: async () => { events.push("refresh"); },
+    recordWritePending: false,
+    saveCloudRecord: async () => { events.push("accepted"); return {}; },
     closeModal: () => { events.push("close"); },
     toast: () => {},
     renderAfterWarehouseWorkflow: () => { events.push("render"); },
@@ -179,5 +179,5 @@ test("cancel arrival also refreshes the open detail after cloud confirmation", a
   };
   runInNewContext(code, context);
   await context.cancelArrival("BK-1");
-  assert.deepEqual(events, ["api", "refresh", "close", "render"]);
+  assert.deepEqual(events, ["accepted", "close", "render"]);
 });

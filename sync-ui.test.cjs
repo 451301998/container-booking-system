@@ -21,7 +21,7 @@ test("a new-version countdown pauses while a form has unsaved input", () => {
   let tick, reloads = 0;
   const context = {
     editedFields, stateDirty: false, syncTimer: null, stateWritePromise: null, syncBlockedByConflict: false,
-    activeCloudWrites: 0,
+    activeCloudWrites: 0, recordWritePending: false,
     updatePromptVisible: false, updateCountdownTimer: null,
     document: { createElement: () => layer, body: { appendChild() {} } },
     setInterval: (callback) => { tick = callback; return 1; }, clearInterval() {},
@@ -38,6 +38,10 @@ test("a new-version countdown pauses while a form has unsaved input", () => {
   for (let i = 0; i < 30; i++) tick();
   assert.equal(reloads, 0);
   context.activeCloudWrites = 0;
+  context.recordWritePending = true;
+  for (let i = 0; i < 30; i++) tick();
+  assert.equal(reloads, 0);
+  context.recordWritePending = false;
   for (let i = 0; i < 30; i++) tick();
   assert.equal(reloads, 1);
 });
@@ -52,7 +56,7 @@ test("an update prompt can be dismissed and reappears after saving", async () =>
   }, remove() { removed = true; } };
   const context = {
     editedFields: new Set([field]), stateDirty: false, syncTimer: null, stateWritePromise: null,
-    syncBlockedByConflict: false, activeCloudWrites: 0, updatePromptVisible: false, deferredUpdateVersion: "", updateCountdownTimer: null,
+    syncBlockedByConflict: false, activeCloudWrites: 0, recordWritePending: false, updatePromptVisible: false, deferredUpdateVersion: "", updateCountdownTimer: null,
     document: { hidden: false, createElement: () => layer, body: { appendChild() {} } },
     setInterval: () => 1, clearInterval: () => { cleared = true; },
     reloadForVersion() {}, toast() {}, APP_RELEASE: "v1",

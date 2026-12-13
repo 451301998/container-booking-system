@@ -40,7 +40,7 @@ test("logging in with a pending draft does not overwrite it with cloud state", a
 test("logout is blocked while a local cloud write remains unresolved", async () => {
   let logoutRequests = 0;
   const context = {
-    stateDirty: true, stateWritePromise: null, syncBlockedByConflict: true,
+    stateDirty: true, stateWritePromise: null, syncBlockedByConflict: true, recordWritePending: false,
     flushBusinessData: async () => { throw new Error("conflict"); },
     api: async () => { logoutRequests++; }, toast() {}, showSyncConflict() {},
   };

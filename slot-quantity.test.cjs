@@ -11,7 +11,7 @@ assert.ok(start >= 0 && end > start, 'Slot quantity handler exists');
 
 function attempt(raw, occupied, initialCapacity = 1) {
   const currentSlot = { id: 'S1', warehouse: 'W1', date: '2026-11-27', time: '08:30', capacity: initialCapacity };
-  const result = { errors: [], saves: 0, logs: 0 };
+  const result = { errors: [], saves: 0 };
   const context = {
     slot: () => currentSlot,
     val: () => raw,
@@ -19,10 +19,11 @@ function attempt(raw, occupied, initialCapacity = 1) {
     bookingCount: () => occupied,
     fieldError: (_field, message) => result.errors.push(message),
     toast: () => {},
-    log: () => { result.logs += 1; },
-    save: () => { result.saves += 1; },
-    closeModal: () => {},
-    render: () => {}
+    saveRecordEdit: (path, { payload }) => {
+      assert.equal(path, '/api/slots/S1/capacity');
+      result.saves += 1;
+      result.sentCapacity = payload.changes.capacity;
+    }
   };
   vm.runInNewContext(`${source.slice(start, end)}\nsaveSlotQuantity('S1');`, context);
   return { ...result, capacity: currentSlot.capacity };
@@ -36,14 +37,14 @@ test('occupied Slot needs capacity strictly above booked count', () => {
     assert.match(result.errors[0], /必须大于已占用数量 1/);
   }
   const increased = attempt('2', 1);
-  assert.equal(increased.capacity, 2);
+  assert.equal(increased.capacity, 1);
+  assert.equal(increased.sentCapacity, 2);
   assert.equal(increased.saves, 1);
-  assert.equal(increased.logs, 1);
 });
 
 test('unoccupied Slot can be set to zero', () => {
   const result = attempt('0', 0, 3);
-  assert.equal(result.capacity, 0);
+  assert.equal(result.sentCapacity, 0);
   assert.equal(result.saves, 1);
 });
 

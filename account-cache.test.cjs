@@ -30,7 +30,7 @@ test("business cache is scoped to the authenticated account", () => {
 test("logout clears the current account cache and in-memory business state", async () => {
   const removed = [];
   const context = {
-    stateDirty: false, stateWritePromise: null, syncBlockedByConflict: false,
+    stateDirty: false, stateWritePromise: null, syncBlockedByConflict: false, recordWritePending: false,
     session: { user: { id: "U1" }, role: "service", token: "token" },
     localStorage: { removeItem: (key) => removed.push(key) },
     cacheKey: () => "cache-U1", LEGACY_STORAGE_KEY: "old-cache",
