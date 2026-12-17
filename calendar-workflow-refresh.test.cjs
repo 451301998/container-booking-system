@@ -72,6 +72,7 @@ test("calendar detail shows the next operation immediately for each saved status
     container: () => ({ id: "C-1", number: "ABCU1234567", size: 40, customer: "CU", warehouse: "WH-1" }),
     warehouse: () => ({ name: "WH-1" }),
     displayDateTime: () => "—",
+    delayTag: () => "",
     arrivalBadge: () => "",
     badge: () => "",
     esc: (value) => String(value ?? ""),
