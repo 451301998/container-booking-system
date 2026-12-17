@@ -302,3 +302,33 @@ svg{flex:none}
 .modal-foot .btn.booking-submitting[aria-busy="true"] { color: transparent; }
 .modal-foot .btn.booking-submitting[aria-busy="true"]::after { right: calc(50% - 7px); color: var(--brand-titanium, #253B54); }
 .modal-foot .btn.primary.booking-submitting[aria-busy="true"]::after { color: white; }
+
+/* V2.3 · Scheduling, lookup and review */
+#quick-actions,.v23-strip,.v23-item{display:flex;align-items:center;flex-wrap:wrap;gap:8px}
+.page-actions{flex-wrap:wrap}
+#quick-actions{gap:6px}
+.v23-strip{margin:12px 0;gap:8px 12px}
+.v23-strip small,.v23-note,.v23-forecast span{color:var(--text-secondary);font-size:13px;line-height:1.6}
+.v23-strip label{display:flex;align-items:center;gap:4px;cursor:pointer}
+.v23-strip input[type=checkbox]{width:16px;height:16px;accent-color:var(--brand-accent)}
+.v23-strip .select{width:auto}
+.v23-gap{margin-top:16px;display:grid;gap:8px}
+.v23-item{padding:12px 0;border-top:1px solid var(--border-subtle)}
+.v23-item>div{flex:1 1 244px;overflow-wrap:anywhere}
+.v23-item .sub{display:block;white-space:normal;margin-top:4px}
+.v23-forecast{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));margin:16px 0;background:var(--surface-subtle);border:1px solid var(--border-default);border-radius:var(--radius-md)}
+.v23-forecast>div{padding:12px;display:grid;gap:4px}
+.v23-forecast>div+div{border-left:1px solid var(--border-default)}
+.v23-forecast .v23-alert,#quick-actions .v23-alert{color:var(--danger)}
+.v23-period{margin:8px 0;border:1px solid var(--border-default);border-radius:var(--radius-md);background:var(--surface-subtle);padding:12px}
+.v23-period summary{color:var(--brand-titanium);font-weight:600;cursor:pointer}
+.v23-period label,#copy-preview label{min-width:0}
+.v23-errors{margin-top:16px;max-height:380px;overflow:auto}
+.v23-errors td{max-width:300px;white-space:normal;overflow-wrap:anywhere}
+@media(max-width:640px){
+  .v23-forecast{grid-template-columns:1fr}
+  .v23-forecast>div{display:flex;flex-wrap:wrap;justify-content:space-between}
+  .v23-forecast>div+div{border-left:0;border-top:1px solid var(--border-default)}
+  .v23-item>div{flex-basis:100%}
+  .v23-strip .btn,.v23-item .btn,#quick-actions .btn{min-height:40px}
+}

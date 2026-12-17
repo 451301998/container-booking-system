@@ -52,6 +52,7 @@
   // A retry is permitted only for an explicitly rejected version, never after a timeout.
   // Compare complete target records and dependencies. Business decisions remain server-side.
   function canRebase(path, payload, base, remote) {
+    if (["move","moveApprove","moveReject"].includes(payload?.action)) return false;
     if (!base || !remote || payload.changes?.active === false) return false;
     const match = /^\/api\/(customers|containers|slots)\/([^/]+)(?:\/(?:quantity|capacity))?$/.exec(path);
     if (!match && path !== "/api/bookings/actions" && path !== "/api/customers") return false;
