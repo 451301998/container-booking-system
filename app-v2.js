@@ -1,6 +1,6 @@
 (() => {
   const LEGACY_STORAGE_KEY="container-booking-production-v1",CACHE_KEY_PREFIX="container-booking-cache-v2-",PENDING_KEY_PREFIX="container-booking-pending-v1-";
-  const APP_RELEASE="20261217-v24-fulfillment-rc1",VERSION_CHECK_INTERVAL=120000;
+  const APP_RELEASE="20261217-v24-fulfillment-r1",VERSION_CHECK_INTERVAL=120000;
   function cleanDocumentUrl({home=false}={}){const url=new URL(location.href);url.search="";if(home){url.hash="";if(url.pathname.endsWith("/index.html"))url.pathname=url.pathname.slice(0,-"index.html".length)}return url.toString()}
   function clearDocumentQuery(){if(!location.search)return;const url=new URL(location.href);url.search="";history.replaceState(history.state,"",`${url.pathname}${url.hash}`)}
   clearDocumentQuery();
@@ -42,7 +42,7 @@
   let session={role:null,user:null,token:sessionStorage.getItem("container-session-token")||"",view:null,filters:{warehouse:"all",customer:"all",query:"",statuses:["draft","reschedule_pending","no_show"],slotDate:"",adminQuery:"",calendarMonth:plusDays(0).slice(0,7),taskDateMode:"focus",taskDate:plusDays(0),taskStatus:"all",taskQuery:"",reviewWarehouse:"all",reviewQuery:"",reviewFrom:"",reviewTo:""},pages:{},pageSizes:{},audit:{rows:[],total:0,page:1,pageSize:20,loading:false,filters:{query:"",warehouseId:"",eventType:"",operator:"",from:"",to:""}},statusMenuOpen:false,selectedDate:plusDays(0),superSelected:null,batchBookingPreview:null,batchBookingSubmitting:false};
   session.selectedContainerIds=new Set();session.batchMenuOpen=false;session.batchDraft=null;
   const CLOUD_POLL_INTERVAL=120000;
-  let suppressCloudSave=false,syncTimer=null,cloudPollTimer=null,lastCloudUpdate="",stateReadPromise=null,stateWritePromise=null,stateDirty=false,syncRetryCount=0,versionCheckTimer=null,updateCountdownTimer=null,updatePromptVisible=false,deferredUpdateVersion="",activeCloudWrites=0;
+  let suppressCloudSave=false,syncTimer=null,cloudPollTimer=null,lastBusinessDate="",lastCloudUpdate="",stateReadPromise=null,stateWritePromise=null,stateDirty=false,syncRetryCount=0,versionCheckTimer=null,updateCountdownTimer=null,updatePromptVisible=false,deferredUpdateVersion="",activeCloudWrites=0;
   let syncStatusText="正在读取云端",lastCloudReadAt="",lastCloudWriteAt="",lastSyncedState=null,lastSyncedSerialized="",syncBlockedByConflict=false,syncConflict=null;
   let recordWritePending=false;
   const syncTimings={localSaveMs:0,serializeMs:0,requestMs:0,refreshMs:0,payloadBytes:0};
@@ -131,7 +131,7 @@
     syncLabel("正在读取云端");const started=performance.now();
     try{const payload=await requestState(true),accounts=data.accounts||[];suppressCloudSave=true;
       if(payload.user){session.user=payload.user;session.role=payload.user.role}
-      data=migrate(payload.state||seed());data.accounts=accounts;lastCloudUpdate=payload.updatedAt||"";
+      data=migrate(payload.state||seed());lastBusinessDate=payload.businessDate||"";data.accounts=accounts;lastCloudUpdate=payload.updatedAt||"";
       lastSyncedSerialized=JSON.stringify(sharedState());lastSyncedState=JSON.parse(lastSyncedSerialized);lastCloudReadAt=nowText();saveLocal();clearPendingDraft();
       syncTimings.refreshMs=Math.round(performance.now()-started);syncLabel("已同步");return data;
     }catch(error){syncLabel("云端读取失败，数据可能不是最新");throw error}
@@ -231,11 +231,12 @@
     try{syncLabel("正在检查云端");const version=await api("/api/state/version");
       if(superseded())return;
       if(session.inbox&&(session.inbox.rows?.length||session.inbox.pending.size))syncReceipts(session.inbox);
-      if(!ContainerSyncPolicy.changed(version.updatedAt,lastCloudUpdate)){lastCloudReadAt=nowText();syncLabel("已同步");return}
+      const newDay=!!version.businessDate&&version.businessDate!==lastBusinessDate;
+      if(!newDay&&!ContainerSyncPolicy.changed(version.updatedAt,lastCloudUpdate)){lastCloudReadAt=nowText();syncLabel("已同步");return}
       const payload=await requestState();if(superseded())return;
       if(payload.user){session.user=payload.user;session.role=payload.user.role}
-      if(payload.updatedAt&&payload.updatedAt!==lastCloudUpdate){const accounts=data.accounts||[];suppressCloudSave=true;
-        data=migrate(payload.state||seed());data.accounts=accounts;lastCloudUpdate=payload.updatedAt;
+      if(newDay||payload.updatedAt&&payload.updatedAt!==lastCloudUpdate){const accounts=data.accounts||[];suppressCloudSave=true;
+        data=migrate(payload.state||seed());lastBusinessDate=payload.businessDate||"";data.accounts=accounts;lastCloudUpdate=payload.updatedAt;
         lastSyncedSerialized=JSON.stringify(sharedState());lastSyncedState=JSON.parse(lastSyncedSerialized);saveLocal();suppressCloudSave=false;renderShell();render();toast("已同步最新预约数据")}
       lastCloudReadAt=nowText();syncLabel("已同步");
     }catch{if(!superseded()&&!syncBlockedByConflict)syncLabel("云端读取失败，数据可能不是最新")}
@@ -257,7 +258,7 @@
     layer.querySelector("#sync-conflict-later").onclick=()=>layer.remove();
   }
   function downloadSyncDraft(){const blob=new Blob([JSON.stringify(sharedState())],{type:"application/json"}),link=document.createElement("a");link.href=URL.createObjectURL(blob);link.download=`货柜预约-未同步草稿-${nowText().replace(/[: ]/g,"-")}.json`;link.click();setTimeout(()=>URL.revokeObjectURL(link.href),1000);const discard=$("#sync-conflict-discard");if(discard)discard.disabled=false;toast("本地草稿已下载，请妥善保管")}
-  async function discardSyncConflict(){if(!window.confirm("已下载本地草稿？继续将放弃本机未同步的修改，并读取云端最新数据。"))return;try{const payload=await requestState(true),accounts=data.accounts||[];suppressCloudSave=true;data=migrate(payload.state||seed());data.accounts=accounts;lastCloudUpdate=payload.updatedAt||"";lastSyncedSerialized=JSON.stringify(sharedState());lastSyncedState=JSON.parse(lastSyncedSerialized);stateDirty=false;syncBlockedByConflict=false;syncConflict=null;lastCloudReadAt=nowText();saveLocal();clearPendingDraft();$("#sync-conflict-layer")?.remove();syncLabel("已同步");renderShell();render()}catch(error){syncLabel("云端读取失败，数据可能不是最新");toast(error.message)}finally{suppressCloudSave=false}}
+  async function discardSyncConflict(){if(!window.confirm("已下载本地草稿？继续将放弃本机未同步的修改，并读取云端最新数据。"))return;try{const payload=await requestState(true),accounts=data.accounts||[];suppressCloudSave=true;data=migrate(payload.state||seed());lastBusinessDate=payload.businessDate||"";data.accounts=accounts;lastCloudUpdate=payload.updatedAt||"";lastSyncedSerialized=JSON.stringify(sharedState());lastSyncedState=JSON.parse(lastSyncedSerialized);stateDirty=false;syncBlockedByConflict=false;syncConflict=null;lastCloudReadAt=nowText();saveLocal();clearPendingDraft();$("#sync-conflict-layer")?.remove();syncLabel("已同步");renderShell();render()}catch(error){syncLabel("云端读取失败，数据可能不是最新");toast(error.message)}finally{suppressCloudSave=false}}
   async function resolveSyncConflict(){
     const button=$("#sync-conflict-merge");if(button)button.disabled=true;
     try{
@@ -1581,7 +1582,7 @@
     const list=operationRows(wid),today=plusDays(0);
     const missed=list.filter(b=>b.status==="no_show"&&b.missedAt?.startsWith(today)).length;
     const abnormal=list.filter(b=>operationDate(b.arrivedAt)===today&&arrivalState(b)==="abnormal").length;
-    return `<div class="v23-strip"><b>今日判定爽约 ${missed}</b><span>今日异常到仓 ${abnormal}</span><span>当前超时 ${list.filter(b=>timeoutFor(b)).length}</span>
+    return `<div class="v23-strip"><b>今日零点爽约 ${missed}</b><span>今日异常到仓 ${abnormal}</span><span>当前超时 ${list.filter(b=>timeoutFor(b)).length}</span>
       <button class="btn small" onclick="App.go('reports')">查看报表</button></div>`;
   }
   function openTimers(id){
