@@ -332,3 +332,29 @@ svg{flex:none}
   .v23-item>div{flex-basis:100%}
   .v23-strip .btn,.v23-item .btn,#quick-actions .btn{min-height:40px}
 }
+
+/* Account-scoped notification center */
+.page-actions .message-bell{position:relative;min-width:38px;min-height:36px;padding:0 9px;overflow:visible}
+#message-count{position:absolute;top:-8px;right:-7px;min-width:19px;padding:1px 5px;background:var(--danger);color:white;line-height:16px;font-size:11px;font-weight:600;text-align:center;border-radius:12px;box-shadow:0 0 0 2px var(--app-background)}
+#message-pop:not([hidden]){display:flex;align-items:center;gap:8px;position:fixed;bottom:24px;right:24px;z-index:39;background:var(--brand-midnight);color:white;box-shadow:var(--shadow-popover);border-radius:12px;max-width:calc(100vw - 40px);padding:6px}
+#message-pop button,.message-link{border:0;background:none;cursor:pointer;font:inherit;font-size:13px;font-weight:600;color:var(--info);border-radius:6px;min-height:36px;padding:0 8px}
+#message-pop button{color:white;text-align:left;overflow-wrap:anywhere;padding:8px 12px}
+#message-pop button:last-child{color:#cedbeb;flex-shrink:0}
+#message-pop button:hover{background:#ffffff1a}
+.message-tabs,.message-actions,.message-head{display:flex;align-items:center;flex-wrap:wrap;gap:8px}
+.message-tabs{padding-bottom:8px}
+.message-tabs .btn[aria-pressed=true]{background:var(--brand-titanium);color:white;border-color:var(--brand-titanium)}
+.message-head{justify-content:space-between;color:var(--text-secondary);font-size:12px}
+.message-head small{font-size:12px}
+.message-link:not(:disabled):hover{background:var(--info-bg)}
+.message-link:disabled{color:var(--text-muted);cursor:default}
+.message-item{padding:16px 0;border-top:1px solid var(--border-default);overflow-wrap:anywhere}
+.message-item h3{font-size:16px;line-height:1.5;margin:8px 0 4px;color:var(--text-primary)}
+.message-item p{font-size:13px;color:var(--text-secondary);margin:6px 0 12px;white-space:pre-wrap}
+.message-item.is-unread h3:before{content:"";display:inline-block;width:8px;height:8px;margin:0 8px 2px 0;border-radius:50%;background:var(--brand-accent)}
+.message-actions .message-link{margin-left:auto}
+@media(max-width:600px){
+  .message-actions .btn,.message-link,.message-tabs .btn,.page-actions .message-bell{min-height:42px}
+  .message-tabs{display:grid;grid-template-columns:1fr 1fr}
+  #message-pop:not([hidden]){bottom:16px;right:16px}
+}

@@ -1,6 +1,6 @@
 (() => {
   const LEGACY_STORAGE_KEY="container-booking-production-v1",CACHE_KEY_PREFIX="container-booking-cache-v2-",PENDING_KEY_PREFIX="container-booking-pending-v1-";
-  const APP_RELEASE="20261217-v23-scheduling-rc1",VERSION_CHECK_INTERVAL=120000;
+  const APP_RELEASE="20261217-v23-scheduling-rc2",VERSION_CHECK_INTERVAL=120000;
   function cleanDocumentUrl({home=false}={}){const url=new URL(location.href);url.search="";if(home){url.hash="";if(url.pathname.endsWith("/index.html"))url.pathname=url.pathname.slice(0,-"index.html".length)}return url.toString()}
   function clearDocumentQuery(){if(!location.search)return;const url=new URL(location.href);url.search="";history.replaceState(history.state,"",`${url.pathname}${url.hash}`)}
   clearDocumentQuery();
@@ -366,7 +366,7 @@
   function clearError(id){const e=$(id);if(!e)return;e.classList.remove("input-invalid");e.closest(".field")?.querySelector(".field-error")?.remove()}
   function fieldError(id,msg){const e=$(id);if(e){clearError(id);e.classList.add("input-invalid");const p=document.createElement("span");p.className="field-error";p.textContent=msg;e.closest(".field")?.appendChild(p);e.focus()}toast(msg);return false}
   const val=id=>$(id)?.value?.trim()||"";
-  function showLogin(){session.bookingFailures=null;session.batchErrorRows=null;session.batchBookingPreview=null;$("#app").classList.add("is-hidden");$("#login-screen").classList.remove("is-hidden");$("#login-screen").innerHTML=`<section class="login-card-wrap login-only"><div class="login-card"><div class="login-brand"><span class="brand-mark" aria-hidden="true">${uiIcon("container")}</span><strong>货柜预约调度台</strong></div><div class="login-eyebrow">LOGISTICS CONTROL PLATFORM · SIGNATURE EDITION</div><h2>登录工作台</h2><p>使用已分配的账号进入货柜预约系统。</p><div class="login-fields"><div class="field"><label for="login-account">账号</label><input id="login-account" class="input" placeholder="请输入账号" autocomplete="username" onkeydown="if(event.key==='Enter') App.login()"></div><div class="field"><label for="login-password">密码</label><div class="password-field"><input id="login-password" class="input" type="password" placeholder="请输入密码" autocomplete="current-password" onkeydown="if(event.key==='Enter') App.login()"><button class="password-toggle icon-btn" type="button" aria-label="显示密码" title="显示密码" onclick="App.togglePassword()">${uiIcon("eye")}</button></div></div></div><button class="btn primary login-btn" onclick="App.login()">登录工作台</button><p class="login-support">账号由后台 IT 管理 · 需要协助请联系系统管理员</p></div></section>`}
+  function showLogin(){resetMessages();session.bookingFailures=null;session.batchErrorRows=null;session.batchBookingPreview=null;$("#app").classList.add("is-hidden");$("#login-screen").classList.remove("is-hidden");$("#login-screen").innerHTML=`<section class="login-card-wrap login-only"><div class="login-card"><div class="login-brand"><span class="brand-mark" aria-hidden="true">${uiIcon("container")}</span><strong>货柜预约调度台</strong></div><div class="login-eyebrow">LOGISTICS CONTROL PLATFORM · SIGNATURE EDITION</div><h2>登录工作台</h2><p>使用已分配的账号进入货柜预约系统。</p><div class="login-fields"><div class="field"><label for="login-account">账号</label><input id="login-account" class="input" placeholder="请输入账号" autocomplete="username" onkeydown="if(event.key==='Enter') App.login()"></div><div class="field"><label for="login-password">密码</label><div class="password-field"><input id="login-password" class="input" type="password" placeholder="请输入密码" autocomplete="current-password" onkeydown="if(event.key==='Enter') App.login()"><button class="password-toggle icon-btn" type="button" aria-label="显示密码" title="显示密码" onclick="App.togglePassword()">${uiIcon("eye")}</button></div></div></div><button class="btn primary login-btn" onclick="App.login()">登录工作台</button><p class="login-support">账号由后台 IT 管理 · 需要协助请联系系统管理员</p></div></section>`}
   function togglePassword(){const input=$("#login-password"),button=$(".password-toggle");if(!input||!button)return;const visible=input.type==="password";input.type=visible?"text":"password";button.innerHTML=uiIcon(visible?"eyeOff":"eye");button.setAttribute("aria-label",visible?"隐藏密码":"显示密码");button.title=visible?"隐藏密码":"显示密码"}
   async function login(){
     const account=val("#login-account"),password=$("#login-password")?.value||"",button=$(".login-btn");
@@ -1211,6 +1211,7 @@
   function rememberFailure(id,message){
     if(!id||!session.user||!readableBox(container(id)))return;
     (session.bookingFailures??=new Map()).set(id,{time:nowText(),message});
+    refreshMessages();
   }
   function todoRows(days){
     const items=[],last=new Map(),current=new Map(),service=hasRole("service"),now=berlinDateTimeParts();
@@ -1257,6 +1258,7 @@
     openModal(service?"客服待办":"临时占用提醒",`<div class="v23-strip">${tabs}${filter}</div><p class="v23-note">${help}</p>${list||'<div class="empty">暂无符合条件的货柜</div>'}`,pager,true);
   }
   function quickActions(){
+    refreshMessages();
     const el=$("#quick-actions");if(!el)return;
     const holds=data.bookings.filter(b=>b.status==="reschedule_pending"&&readableBox(container(b.containerId)));
     const overdue=holds.filter(b=>(reviewWaitingMinutes({createdAt:b.history?.find(h=>h.title==="运营指定新日期")?.time})??0)>=120);
@@ -1350,7 +1352,133 @@
     log("复制 Slot 配置",wid+" · "+days.map(x=>x.from+" → "+x.date).join("、"));
     return confirmSharedSave("已复制 "+days.length+" 天配置");
   }
-  Object.assign(window.App,{clearReviewFilters,openSlotCopy,previewCopy,applyCopy,generateDates,downloadBookingErrors,openLookup,lookupBoxes,openTodos,pickRecommendation,openMove,submitMove,decideMove,clearTaskFilters,showOverdueTasks});
+
+  // Notifications reuse the authorized state. Read markers are local and never submitted with a booking.
+  const messageLabels={review:"去审核",confirm:"确认时段",follow:"查看占用",move:"重新改期",book:"去预约",verify:"核对详情",detail:"查看详情",
+    arrived:"登记到仓",unloading:"开始卸柜",completed:"完成卸货",departed:"司机离场"};
+  function messageRows(){
+    if(!session.user||!session.role)return [];
+    return BookingNotifications.build({state:data,roles:accountRoles(session.user),userId:session.user.id,
+      allowed:canAccessWarehouse,now:berlinDateTimeParts().sortValue,today:plusDays(0),activeStatuses,
+      stamp:t=>parseRecordedDateTime(t)?.sortValue,failures:session.bookingFailures});
+  }
+  function hideMessagePop(){
+    clearTimeout(hideMessagePop.timer);
+    const pop=$("#message-pop");if(pop){pop.hidden=true;pop.firstElementChild.textContent=""}
+  }
+  function resetMessages(){
+    session.inbox=null;hideMessagePop();
+    if($("#message-center"))closeDrawer();
+    const count=$("#message-count");if(count){count.hidden=true;count.textContent=""}
+  }
+  function refreshMessages(announce=true){
+    if(!session.user||!session.role||!$("#message-bell"))return;
+    if(!globalThis.BookingNotifications){
+      $("#message-bell").disabled=true;$("#message-bell").title="消息组件未加载，请刷新页面";return;
+    }
+    const key="booking-inbox-v1:"+session.user.id;
+    if(session.inbox?.key!==key){
+      let read=[];
+      try{const items=JSON.parse(localStorage.getItem(key)||"[]");if(Array.isArray(items))read=items}catch{}
+      session.inbox={key,read:new Set(read),known:new Set(),tab:"all",page:0};
+    }
+    const box=session.inbox,rows=messageRows(),unread=rows.filter(x=>!box.read.has(x.key));
+    const fresh=unread.filter(x=>!box.known.has(x.key));
+    box.known=new Set(rows.map(x=>x.key));box.rows=rows;
+    const count=$("#message-count");
+    count.textContent=unread.length>99?"99+":String(unread.length);count.hidden=!unread.length;
+    const summary="消息中心，"+unread.length+" 条未读，"+rows.filter(x=>x.task).length+" 条待处理";
+    $("#message-bell").setAttribute("aria-label",summary);$("#message-bell").title=summary;
+    if($("#message-center"))paintMessages();
+    if(!unread.length||$("#message-center"))hideMessagePop();
+    else if(announce&&fresh.length&&!document.hidden&&!stateDirty&&!syncBlockedByConflict){
+      const pop=$("#message-pop");
+      clearTimeout(hideMessagePop.timer);
+      pop.firstElementChild.textContent=fresh.length===1?fresh[0].title+" · "+fresh[0].number:`${fresh.length} 条新消息 · ${fresh[0].title} 等`;
+      pop.hidden=false;hideMessagePop.timer=setTimeout(hideMessagePop,7000);
+    }
+  }
+  function openMessages(tab="all"){
+    if(!session.user||recordWritePending||!globalThis.BookingNotifications)return;
+    refreshMessages(false);hideMessagePop();
+    const box=session.inbox;if(!box)return;
+    box.tab=tab;box.page=0;
+    openReadOnlyDrawer("消息中心",'<div id="message-center"></div>');paintMessages();
+  }
+  function paintMessages(){
+    const box=session.inbox,el=$("#message-center");if(!box||!el)return;
+    const unread=x=>!box.read.has(x.key);
+    const tabs=[["all","全部",box.rows],["unread","未读",box.rows.filter(unread)],["task","待处理",box.rows.filter(x=>x.task)],["read","已读",box.rows.filter(x=>!unread(x))]];
+    const rows=tabs.find(t=>t[0]===box.tab)?.[2]||box.rows,limit=20,pages=Math.max(1,Math.ceil(rows.length/limit));
+    box.page=Math.min(box.page,pages-1);
+    const start=box.page*limit;
+    const item=(x,i)=>{
+      const role={warehouse:"仓库",ops:"运营",service:"客服"}[x.role],n=start+i;
+      return `<article class="message-item ${unread(x)?"is-unread":""}">
+        <div class="message-head"><span class="badge ${x.urgent?"bad":x.task?"info":"neutral"}">${role} · ${x.task?"待处理":"处理结果"}</span>
+        <time>${esc(x.time||"时间未记录")}</time></div>
+        <h3>${esc(x.title)}</h3><div><b>${esc(x.number)}</b> · ${esc(x.warehouse)}</div>
+        <p>${esc(x.reason)}</p>
+        <div class="message-actions"><button class="btn small ${x.task?"primary":""}" onclick="App.useMessage(${n},'action')">${messageLabels[x.action]}</button>
+        ${!["detail","verify","follow"].includes(x.action)?`<button class="btn small" onclick="App.useMessage(${n},'detail')">详情</button>`:""}
+        <button class="btn small" onclick="App.useMessage(${n},'timeline')">历史流水</button>
+        <button class="message-link" onclick="App.useMessage(${n},'read')">${unread(x)?"标为已读":"标为未读"}</button></div>
+      </article>`;
+    };
+    box.filtered=rows;
+    const html=`<div class="message-tabs">${tabs.map(([id,title,list])=>`<button class="btn small" aria-pressed="${box.tab===id}" onclick="App.messageTab('${id}')">${title} ${list.length}</button>`).join("")}</div>
+      <div class="message-head"><small>已读仅在此浏览器生效，不会完成待办。</small><button type="button" class="message-link" ${tabs[1][2].length?"":"disabled"} onclick="App.readAllMessages()">全部已读</button></div>
+      ${rows.slice(start,start+limit).map(item).join("")||'<div class="empty"><strong>暂无相关消息</strong>随预约数据同步更新</div>'}
+      ${pages>1?`<div class="message-actions"><button class="btn small" ${!box.page?"disabled":""} onclick="App.messageTab('${box.tab}',${box.page-1})">上一页</button>${box.page+1} / ${pages}<button class="btn small" ${box.page+1>=pages?"disabled":""} onclick="App.messageTab('${box.tab}',${box.page+1})">下一页</button></div>`:""}`;
+    if(box.html!==html||!el.childElementCount){el.innerHTML=html;box.html=html}
+  }
+  function messageTab(tab,page=0){
+    const box=session.inbox;box.tab=tab;box.page=page;paintMessages();
+    const body=$("#message-center")?.closest(".drawer-body");if(body)body.scrollTop=0;
+  }
+  function saveReadMarkers(){
+    const {read,key}=session.inbox;
+    try{localStorage.setItem(key,JSON.stringify([...read].slice(-10000)))}catch{toast("本机无法保存已读状态，仅本次登录有效")}
+    refreshMessages(false);
+  }
+  function readAllMessages(){
+    const box=session.inbox;
+    for(const x of box.rows)box.read.add(x.key);
+    saveReadMarkers();
+  }
+  function useMessage(n,mode){
+    const box=session.inbox,shown=box?.filtered[n];if(!shown)return;
+    const x=messageRows().find(v=>v.key===shown.key);
+    if(!x||x.action!==shown.action){refreshMessages(false);return toast("该事项已更新，请查看最新消息")}
+    if(mode==="read"&&box.read.has(x.key))box.read.delete(x.key);else box.read.add(x.key);
+    saveReadMarkers();
+    if(mode==="read")return;
+    closeDrawer();
+    if(mode==="timeline")return openAuditTimeline(x.number);
+    if(mode==="detail")return openDetail(x.containerId);
+    const id=x.bookingId;
+    if(x.action==="review")return openReview(id);
+    if(x.action==="book")return openBooking(x.containerId);
+    if(x.action==="move")return openMove(id);
+    if(x.action==="confirm"){
+      const b=data.bookings.find(t=>t.id===id);
+      if(!hasRole("service")||b?.status!=="reschedule_pending")return toast("申请已更新");
+      return openModal("确认运营指定的新时段",`<div class="notice"><strong>${esc(x.number)}</strong>${esc(x.warehouse)}</div>
+        <p>${esc(x.reason)}</p><p class="v23-note">接受后转为正式预约，拒绝后释放临时占用。</p>`,
+        `<button class="btn danger" value="${esc(id)}" onclick="App.rejectReschedule(this.value)">拒绝</button><button class="btn primary" value="${esc(id)}" onclick="App.acceptReschedule(this.value)">接受新时段</button>`);
+    }
+    if(Object.hasOwn(workflowActions,x.action))return openWorkflowAction(id,x.action);
+    return openDetail(x.containerId);
+  }
+  window.addEventListener("storage",event=>{
+    const box=session.inbox;if(!box||event.key!==box.key)return;
+    try{const keys=JSON.parse(event.newValue||"[]");if(Array.isArray(keys))box.read=new Set(keys)}catch{return}
+    refreshMessages(false);
+  });
+  // Re-evaluate German date / overdue boundaries locally, without another cloud request.
+  setInterval(()=>{if(session.user&&!document.hidden&&!recordWritePending)refreshMessages()},60000);
+
+  Object.assign(window.App,{clearReviewFilters,openMessages,messageTab,readAllMessages,useMessage,hideMessagePop,openSlotCopy,previewCopy,applyCopy,generateDates,downloadBookingErrors,openLookup,lookupBoxes,openTodos,pickRecommendation,openMove,submitMove,decideMove,clearTaskFilters,showOverdueTasks});
   $("#modal").addEventListener("keydown",trapDialogTab);$("#drawer").addEventListener("keydown",trapDialogTab);
   $("#sync-retry").addEventListener("click",retryCloudSync);
   $("#profile-details").addEventListener("click",openProfileDetails);
