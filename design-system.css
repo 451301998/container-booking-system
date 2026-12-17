@@ -296,3 +296,9 @@ svg{flex:none}
 .batch-preview-table{margin-top:16px;max-height:420px;overflow:auto;border:1px solid var(--border-default);border-radius:var(--radius-md)}
 .batch-preview-table .data-table{min-width:680px}
 @media(max-width:760px){.review-toolbar .input:first-child,.task-toolbar .input:first-child,.review-toolbar .select,.task-toolbar .select,.review-toolbar .compact-date-filter,.review-toolbar .compact-date-filter .input,.task-toolbar .input[type=date]{width:100%;max-width:none}.review-toolbar .compact-date-filter{justify-content:space-between}.task-overdue-notice{align-items:flex-start;flex-direction:column}}
+
+.booking-badges { display: inline-flex; flex-wrap: wrap; align-items: center; gap: 4px; }
+.booking-badges .badge { white-space: nowrap; }
+.modal-foot .btn.booking-submitting[aria-busy="true"] { color: transparent; }
+.modal-foot .btn.booking-submitting[aria-busy="true"]::after { right: calc(50% - 7px); color: var(--brand-titanium, #253B54); }
+.modal-foot .btn.primary.booking-submitting[aria-busy="true"]::after { color: white; }
