@@ -11,7 +11,7 @@
     warehouse:[["warehouse-calendar","□","仓库日历"],["warehouse-tasks","▤","作业清单"],["audit-logs","☷","系统预约日志"]],
     it:[["it-dashboard","◆","系统总览"],["data-admin","✎","数据修改"],["containers","▤","货柜清单"],["customers","◎","客户管理"],["warehouses","⌂","仓库管理"],["audit","✓","预约审核"],["slots","◷","Slot 配置"],["super","⚡","超级预约"],["warehouse-calendar","□","仓库日历"],["warehouse-tasks","▤","作业清单"],["audit-logs","☷","系统预约日志"],["accounts","♙","账号管理"]]
   };
-  for(const menus of Object.values(navItems))menus.push(["reports","","预约报表"]);
+  for(const menus of Object.values(navItems))menus.push(["reports","","预约报表"],["follow","","异常跟进"]);
   const statusMap={no_show:["已爽约","bad"],draft:["待预约","neutral"],pending:["待运营审核","wait"],reschedule_pending:["待客服确认","info"],confirmed:["已预约","ok"],arrived:["已到仓","info"],unloading:["卸柜中","wait"],completed:["已完成卸货","ok"],departed:["司机已离场","neutral"],rejected:["已拒绝","bad"],customer_rejected:["客服拒绝改期","bad"],cancelled:["已取消","neutral"]};
   const occupiedStatuses=["no_show","reschedule_pending","confirmed","arrived","unloading","completed","departed"],activeStatuses=["pending",...occupiedStatuses.filter(status=>status!=="no_show")];
   const accountRoles=user=>AccountPolicy.roles(user);
@@ -68,12 +68,12 @@
   }
   function resetWorkspace(){
     Object.assign(health,{last:null,problem:"",pending:null,checking:false,savedMs:null});
-    session.focusDate=null;session.calendarMode=null;session.follow=null;session.lastChanges=[];
+    session.focusDate=null;session.calendarMode=null;session.follow=null;session.lookupCalendar=false;session.batchReturn=null;session.lastChanges=[];
     lastCloudReadAt="";lastCloudWriteAt="";
     Object.keys(syncTimings).forEach(k=>syncTimings[k]=0);
     $("#v25-notice")?.remove();closeDrawer();closeModal();paintNetwork();
   }
-  async function verifyPending(){
+  async function verifyPending(retryBody){
     const job=health.pending;
     if(!job)return;
     if(job.token!==session.token||health.checking)throw Error("请等待同步核对完成");
@@ -82,6 +82,16 @@
       const remote=await api("/api/state/version");
       if(job!==health.pending||job.token!==session.token)throw Error("账号或待提交内容已更改");
       if(!remote.updatedAt||remote.updatedAt!==job.base||remote.businessDate&&job.date&&remote.businessDate!==job.date){
+        // Only a deliberate repeat of the same booking can enter the existing
+        // version-conflict path, after proving the target and capacity are untouched.
+        if(job.path==="/api/bookings/actions"&&retryBody===job.body&&remote.businessDate===job.date){
+          const latest=await requestState(true);
+          const scope=u=>JSON.stringify([u?.id,u?.roles,u?.role,u?.warehouseIds]);
+          if(health.pending===job&&job.token===session.token&&scope(latest.user)===scope(session.user)&&
+             ContainerSyncPolicy.canRebase(job.path,JSON.parse(job.body),lastSyncedState,migrate(latest.state))){
+            health.pending=null;return;
+          }
+        }
         const e=Error("云端版本已更新，原操作可能已生效。已停止重试，请保留表单并核对最新数据。");
         e.status=409;e.code="RECHECK_REQUIRED";throw e;
       }
@@ -97,7 +107,12 @@
       if(!$("#modal").classList.contains("is-hidden")||hasUnsavedFormFields()){
         toast("云端版本未变，请在原表单重新确认提交");return;
       }
-      if(!window.confirm("云端版本未变，重新提交上次未确认的操作？"))return;
+      if(!window.confirm("云端版本未变，重新提交上次未确认的操作？")){
+        if(window.confirm("放弃本次本机重试，并重新读取云端？此操作不会删除云端记录。")){
+          await refreshState();renderShell();render();refreshVisibleCalendarDay();
+        }
+        return;
+      }
       recordWritePending=true;
       await api(job.path,{method:job.method,body:job.body});
       await refreshState();renderShell();render();refreshVisibleCalendarDay();
@@ -115,8 +130,8 @@
     const versioned=isWrite&&typeof options.body==="string"&&JSON.parse(options.body)?.expectedUpdatedAt;
     const token=session.token;
     if(versioned&&health.pending){
-      await verifyPending();
-      if(health.pending?.path!==path||health.pending?.base!==versioned)throw Error("请先核对上一次未确认的提交");
+      await verifyPending(options.body);
+      if(health.pending&&(health.pending.path!==path||health.pending.base!==versioned||path!=="/api/state"&&health.pending.body!==options.body))throw Error("请先核对上一次未确认的提交");
     }
     const start=performance.now();
     if(isWrite)activeCloudWrites++;
@@ -158,6 +173,9 @@
       }
       const b=data.bookings.find(b=>b.id===x.booking),s=slot(b?.slotId);
       if(s){
+        for(const node of $$(".v25-cell").filter(n=>n.value===s.id)){
+          const label=node.firstElementChild;label.dataset.flash=x.tone;setTimeout(()=>{delete label.dataset.flash},4500);
+        }
         const day=$$(".signature-calendar-day").find(d=>d.getAttribute("aria-label")?.startsWith(s.date));
         if(day){day.dataset.flash=x.tone;setTimeout(()=>{delete day.dataset.flash},4500)}
       }
@@ -328,7 +346,7 @@
     }
   }
   async function pollCloudState(){
-    if(health.pending||document.hidden||!session.user||syncTimer||stateDirty||stateWritePromise||syncBlockedByConflict||recordWritePending)return;
+    if(session.follow?.saving||health.pending||document.hidden||!session.user||syncTimer||stateDirty||stateWritePromise||syncBlockedByConflict||recordWritePending)return;
     if(hasUnsavedFormFields()){syncLabel("编辑中，暂停云端检查");return}
     const user=session.user,readVersion=lastCloudUpdate;
     const superseded=()=>recordWritePending||session.user!==user||lastCloudUpdate!==readVersion||syncTimer||stateDirty||stateWritePromise;
@@ -384,7 +402,7 @@
   function startCloudPolling(){stopCloudPolling();if(!session.user||document.hidden)return;cloudPollTimer=setInterval(pollCloudState,CLOUD_POLL_INTERVAL)}
   function handleVisibilityChange(){if(document.hidden){stopCloudPolling();return}checkAppVersion();if(session.user){pollCloudState();startCloudPolling()}}
   function reloadForVersion(){location.replace(cleanDocumentUrl({home:true}))}
-  function hasUnsavedFormFields(){for(const field of editedFields)if(!field.isConnected)editedFields.delete(field);return editedFields.size>0}
+  function hasUnsavedFormFields(){for(const field of editedFields)if(!field.isConnected||field.closest?.(".v25-filters,.signature-calendar-toolbar,.container-panel .toolbar"))editedFields.delete(field);return editedFields.size>0}
   function hasUnsavedWork(){return !!(health.pending||stateDirty||syncTimer||stateWritePromise||syncBlockedByConflict||recordWritePending||activeCloudWrites>0||hasUnsavedFormFields())}
   function showUpdatePrompt(version){
     if(updatePromptVisible)return;updatePromptVisible=true;deferredUpdateVersion="";let seconds=30;
@@ -435,14 +453,21 @@
     returnDialogFocus(modalReturnFocus);modalReturnFocus=null;
   }
   function closeDrawer(){
+    if(session.follow?.saving)return;
     const el=$("#drawer");if(el.classList.contains("is-hidden"))return;
     if(el.dataset.calendarDate)$$(".signature-calendar-day.is-selected").forEach(day=>{day.classList.remove("is-selected");day.setAttribute("aria-pressed","false")});
     delete el.dataset.calendarDate;
     el.classList.add("is-hidden");el.innerHTML="";
     returnDialogFocus(drawerReturnFocus);drawerReturnFocus=null;
+    const back=session.batchReturn;session.batchReturn=null;
+    if(back&&session.user&&session.view==="containers"){
+      openBatchLookup(back.text);queryBatch();
+      ["status","warehouse","customer"].forEach((k,i)=>{$("#v25-"+k).value=back.filters[i]});
+      queryBatch("filter");$(".modal-body").scrollTop=back.top||0;
+    }
   }
   function focusDialog(layer){
-    requestAnimationFrame(()=>{const target=layer.querySelector(".modal-body input:not([disabled]),.modal-body select:not([disabled]),.drawer-body input:not([disabled]),.close");target?.focus({preventScroll:true})});
+    requestAnimationFrame(()=>{if(layer.classList.contains("is-hidden")||layer.contains(document.activeElement))return;const target=layer.querySelector(".modal-body input:not([disabled]),.modal-body select:not([disabled]),.drawer-body input:not([disabled])")||layer.querySelector(".close");target?.focus({preventScroll:true})});
   }
   function trapDialogTab(event){
     if(event.key!=="Tab")return;
@@ -501,6 +526,7 @@
   }
   function visibleNavItems(){if(isIT())return navItems.it;const seen=new Set(),items=[];accountRoles(session.user).forEach(role=>(navItems[role]||[]).forEach(item=>{if(!seen.has(item[0])){seen.add(item[0]);items.push(item)}}));return items}
   const navIconPaths={
+    follow:'<path d="M4 21V4c5-4 10 4 16 0v11c-6 4-11-4-16 0"/>',
     reports:'<path d="M4 3v17h17M8 15v-4m5 4V5m5 10V8"/>',
     dashboard:'<rect x="3" y="3" width="7" height="7" rx="1"/><rect x="14" y="3" width="7" height="7" rx="1"/><rect x="3" y="14" width="7" height="7" rx="1"/><rect x="14" y="14" width="7" height="7" rx="1"/>',
     containers:'<rect x="2.5" y="5" width="19" height="14" rx="1.5"/><path d="M7 7v10m4-10v10m4-10v10m4-10v10"/>',
@@ -516,7 +542,7 @@
   function navIconMarkup(view){const key=view.includes("calendar")?"booking":view.includes("tasks")?"audit":view.includes("dashboard")?"dashboard":view.includes("audit-logs")?"audit":view;return `<svg viewBox="0 0 24 24" aria-hidden="true" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round">${navIconPaths[key]||navIconPaths.dashboard}</svg>`}
   function uiIcon(name){const paths={container:'<rect x="3" y="6" width="18" height="13" rx="2"/><path d="M7 8v9m4-9v9m4-9v9m4-9v9M6 19v2m12-2v2"/>',close:'<path d="M5 5l14 14M19 5 5 19"/>',eye:'<path d="M2 12s3.6-6 10-6 10 6 10 6-3.6 6-10 6-10-6-10-6Z"/><circle cx="12" cy="12" r="3"/>',eyeOff:'<path d="M3 3l18 18M10.6 6.1A11.2 11.2 0 0 1 12 6c6.4 0 10 6 10 6a13.7 13.7 0 0 1-3.1 3.5M6.2 7.8C3.5 9.5 2 12 2 12s3.6 6 10 6c1.3 0 2.5-.2 3.6-.6"/>',plus:'<path d="M12 5v14M5 12h14"/>',bolt:'<path d="m13 2-9 12h7l-1 8 10-12h-7V2Z"/>',chevronLeft:'<path d="m15 18-6-6 6-6"/>',chevronRight:'<path d="m9 18 6-6-6-6"/>'};return `<svg viewBox="0 0 24 24" aria-hidden="true" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">${paths[name]||paths.container}</svg>`}
   function decorateActionIcons(root){const buttons=root.matches?.("button")?[root]:root.querySelectorAll?.("button")||[];for(const button of buttons){if(button.dataset.iconized)continue;const first=button.firstChild,last=button.lastChild,lead=first?.nodeType===Node.TEXT_NODE?first.textContent.match(/^(\s*)([＋⚡‹×])\s*/):null,tail=last?.nodeType===Node.TEXT_NODE?last.textContent.match(/\s*([›])\s*$/):null;if(lead){const icon=document.createElement("span");icon.className="button-icon";icon.setAttribute("aria-hidden","true");icon.innerHTML=uiIcon(({"＋":"plus","⚡":"bolt","‹":"chevronLeft","×":"close"})[lead[2]]);first.textContent=first.textContent.slice(lead[0].length);button.prepend(icon);button.dataset.iconized="true"}else if(tail){const icon=document.createElement("span");icon.className="button-icon";icon.setAttribute("aria-hidden","true");icon.innerHTML=uiIcon("chevronRight");last.textContent=last.textContent.slice(0,-tail[0].length);button.append(icon);button.dataset.iconized="true"}}}
-  const navGroups=[{label:"工作台",views:["dashboard","ops-dashboard","it-dashboard"]},{label:"预约与调度",views:["booking","audit","slots","super","warehouse-calendar","warehouse-tasks"]},{label:"基础数据",views:["containers","customers","warehouses","data-admin"]},{label:"数据分析",views:["reports"]},{label:"系统管理",views:["audit-logs","accounts"]}];
+  const navGroups=[{label:"工作台",views:["dashboard","ops-dashboard","it-dashboard"]},{label:"预约与调度",views:["booking","audit","slots","super","warehouse-calendar","warehouse-tasks"]},{label:"基础数据",views:["containers","customers","warehouses","data-admin"]},{label:"数据分析",views:["follow","reports"]},{label:"系统管理",views:["audit-logs","accounts"]}];
   function navGroupFor(view){return navGroups.find(group=>group.views.includes(view))?.label||"工作台"}
   function renderShell(){
     const labels=roleLabels(session.user),items=visibleNavItems();syncLabel(syncStatusText);
@@ -541,9 +567,9 @@
     const body=`<div class="detail-grid"><div class="detail"><span>当前状态</span><strong>${esc(syncStatusText)}</strong></div><div class="detail"><span>最近读取</span><strong>${esc(lastCloudReadAt||"尚未成功")}</strong></div><div class="detail"><span>最近保存</span><strong>${esc(lastCloudWriteAt||"尚未提交")}</strong></div><div class="detail"><span>上次成功保存耗时</span><strong>${health.savedMs==null?"—":health.savedMs+" ms"}</strong></div><div class="detail"><span>网络质量</span><strong>${quality()} · ${health.last==null?"—":health.last+" ms"}</strong></div><div class="detail"><span>待同步批次</span><strong>${Number(!!(health.pending||stateDirty||stateWritePromise||recordWritePending))}</strong></div><div class="detail"><span>提交数据</span><strong>${(syncTimings.payloadBytes/1024).toFixed(1)} KiB</strong></div><div class="detail"><span>序列化 / 本机草稿</span><strong>${syncTimings.serializeMs} / ${syncTimings.localSaveMs} ms</strong></div></div><p class="profile-permission-note">这些数值仅记录当前页面最近一次操作；可用于排查“已同步”出现较慢的问题。</p>`;
     openReadOnlyDrawer("同步诊断",body+`<button class="btn primary" onclick="App.closeDrawer();App.checkCloud()">${health.pending||stateDirty?"核对并重试":"立即检查更新"}</button>`);
   }
-  async function go(view){closeProfileMenu();if(view!=="containers")clearContainerSelection();session.view=view;$(".sidebar").classList.remove("open");document.body.classList.remove("mobile-nav-open");$("#mobile-menu").setAttribute("aria-expanded","false");if(view==="accounts"&&isIT()){try{await refreshAccounts()}catch(error){toast(error.message)}}renderShell();if(view==="audit-logs"){renderAuditLogs();await loadAuditLogs();return}render()}
+  async function go(view){closeProfileMenu();if(view!=="containers")clearContainerSelection();if(view==="follow")session.follow=null;session.view=view;$(".sidebar").classList.remove("open");document.body.classList.remove("mobile-nav-open");$("#mobile-menu").setAttribute("aria-expanded","false");if(view==="accounts"&&isIT()){try{await refreshAccounts()}catch(error){toast(error.message)}}renderShell();if(view==="audit-logs"){renderAuditLogs();await loadAuditLogs();return}render()}
   const pendingCount=()=>data.bookings.filter(b=>(b.status==="pending"||b.changeRequest)&&isContainerVisible(container(b.containerId))).length,activeBookings=()=>data.bookings.filter(b=>activeStatuses.includes(b.status)&&isContainerVisible(container(b.containerId)));
-  function render(){if(!session.role){showLogin();return}quickActions();const views={reports:renderReports,dashboard:renderDashboard,containers:renderContainers,booking:renderBookingCenter,customers:renderCustomers,warehouses:renderWarehouses,"ops-dashboard":renderOpsDashboard,audit:renderAudit,slots:renderSlots,super:renderSuperView,"warehouse-calendar":renderWarehouseCalendar,"warehouse-tasks":renderWarehouseTasks,"audit-logs":renderAuditLogs,"it-dashboard":renderITDashboard,"data-admin":renderDataAdmin,accounts:renderAccounts};(views[session.view]||views[defaultViewFor(session.user)])()}
+  function render(){if(!session.role){showLogin();return}quickActions();const views={follow:renderCases,reports:renderReports,dashboard:renderDashboard,containers:renderContainers,booking:renderBookingCenter,customers:renderCustomers,warehouses:renderWarehouses,"ops-dashboard":renderOpsDashboard,audit:renderAudit,slots:renderSlots,super:renderSuperView,"warehouse-calendar":renderWarehouseCalendar,"warehouse-tasks":renderWarehouseTasks,"audit-logs":renderAuditLogs,"it-dashboard":renderITDashboard,"data-admin":renderDataAdmin,accounts:renderAccounts};(views[session.view]||views[defaultViewFor(session.user)])()}
 
   /* Signature dashboard: read-only projections of already authorized state. */
   function operationDate(value){
@@ -790,9 +816,11 @@
     const week=mode==="week",days=week?Dispatch.week(date):[date],delta=days.length;
     const sites=new Set(accessibleWarehouses().filter(w=>w.active&&(wid==="all"||w.id===wid)).map(w=>w.id));
     const bySlot=new Map(),times=new Set(),groups=new Map(),used=new Map();
+    const allowedBoxes=new Set(data.containers.filter(readableBox).map(c=>c.id));
+    const targetSlots=new Set(data.slots.filter(s=>sites.has(s.warehouse)&&days.includes(s.date)).map(s=>s.id));
     for(const b of data.bookings){
       if(occupiedStatuses.includes(b.status))used.set(b.slotId,(used.get(b.slotId)||0)+1);
-      if(!canLocate(b))continue;
+      if(!targetSlots.has(b.slotId)||!allowedBoxes.has(b.containerId)||!occupiedStatuses.includes(b.status)||b.status==="reschedule_pending")continue;
       if(!bySlot.has(b.slotId))bySlot.set(b.slotId,[]);
       bySlot.get(b.slotId).push(b);
     }
@@ -814,13 +842,18 @@
       const cls=!s.active?"off":s.superOnly?"special":left<0?"over":left===0?"full":"free";
       const head=`<span class="v25-slot ${cls}"><span>${esc(warehouse(s.warehouse)?.name)}${rows.some(b=>b.super)&&!s.superOnly?" · 含超级预约":""}</span><strong>${count}/${s.capacity}</strong><span>${label}</span></span>`;
       return week?`<button class="v25-cell" value="${esc(s.id)}" onclick="App.showSlot(this.value)">${head}</button>`:
-        `<section class="v25-daygroup">${head}${rows.length?warehouseTaskTable(rows,"","timeline"):'<p class="sub">暂无预约货柜</p>'}</section>`;
+        `<section class="v25-daygroup">${head}${rows.length?timelineRows(rows,s):'<p class="sub">暂无预约货柜</p>'}</section>`;
     }
     const sorted=[...times].sort(),idx=buildCalendarIndex(wid);
-    const body=week?`<div class="table-wrap v25-week"><table class="data-table"><thead><tr><th>时间</th>${days.map((d,i)=>`<th><button type="button" class="btn small ${d===plusDays(0)?"primary":""}" onclick="App.switchCalendar('day','${d}')">周${"一二三四五六日"[i]} · ${d.slice(5)}</button>${calendarCapacityMarkup(calendarCapacity(d,wid,idx))}</th>`).join("")}</tr></thead>
+    const body=week?`<div class="table-wrap v25-week signature-calendar-wrap"><table class="data-table"><thead><tr><th>时间</th>${days.map((d,i)=>`<th><button type="button" class="btn small ${d===plusDays(0)?"primary":""}" onclick="App.switchCalendar('day','${d}')">周${"一二三四五六日"[i]} · ${d.slice(5)}</button>${calendarCapacityMarkup(calendarCapacity(d,wid,idx))}</th>`).join("")}</tr></thead>
       <tbody>${sorted.map(t=>`<tr><th>${esc(t)}</th>${days.map(d=>`<td>${(groups.get(d+"|"+t)||[]).map(cell).join("")||'<span class="sub">未配置</span>'}</td>`).join("")}</tr>`).join("")}</tbody></table></div>`:
       sorted.map(t=>`<div class="v25-time"><time>${esc(t)}</time><div>${groups.get(date+"|"+t).map(cell).join("")}</div></div>`).join("");
     $("#view").innerHTML=`<section class="panel"><div class="panel-head"><h2>${title}</h2><span class="sub">已占用 / 接柜数量 · ${week?"点击时段查看明细":"按预约时间排列"}</span></div>${sorted.length?body:'<div class="empty">本时段暂无配置或预约</div>'}</section>`;
+    const wrap=$("#view .v25-week");
+    if(wrap&&wrap.scrollWidth>wrap.clientWidth){
+      const cell=wrap.querySelectorAll("thead th")[1+days.indexOf(date)];
+      if(cell)wrap.scrollLeft=Math.max(0,cell.offsetLeft-wrap.clientWidth/2+cell.clientWidth/2);
+    }
   }
   function showSlot(id){
     const s=slot(id);if(!s||!canAccessWarehouse(s.warehouse))return;
@@ -887,7 +920,23 @@
   function showOverdueTasks(){session.filters.taskDateMode="all";session.filters.taskStatus="overdue";session.pages["warehouse-tasks"]=1;renderWarehouseTasks()}
   function clearTaskFilters(){Object.assign(session.filters,{taskDateMode:"focus",taskDate:plusDays(0),taskStatus:"all",taskQuery:""});session.pages["warehouse-tasks"]=1;renderWarehouseTasks()}
   function renderWarehouseTasks(){const f=session.filters,wid=f.warehouse;if(wid!=="all"&&!canAccessWarehouse(wid))f.warehouse="all";const selectedWid=f.warehouse,allRows=taskBaseRows(selectedWid),overdue=allRows.filter(b=>isOverdueArrival(b)).length,rows=allRows.filter(b=>taskMatchesFilters(b));setHeader("仓库作业清单",`${canOperateWarehouse()?"登记到仓、卸柜开始、完成卸货和司机离场":"仅供查看；现场处理按钮只对仓库角色开放"} · 当前筛选 ${rows.length} 条`,`<select class="select" aria-label="筛选仓库" onchange="App.setFilter('warehouse',this.value)">${warehouseFilterOptions(selectedWid)}</select><button class="btn" onclick="App.exportTasks()">导出筛选结果</button>`);$("#view").innerHTML=`<section class="panel"><div class="toolbar task-toolbar"><input class="input" aria-label="搜索柜号或参考号" placeholder="搜索柜号或参考号" value="${esc(f.taskQuery)}" onchange="App.setFilter('taskQuery',this.value)" onkeydown="if(event.key==='Enter') this.blur()"><select class="select" aria-label="筛选作业日期" onchange="App.setFilter('taskDateMode',this.value)"><option value="focus" ${f.taskDateMode==="focus"?"selected":""}>今天及历史未完成</option><option value="today" ${f.taskDateMode==="today"?"selected":""}>仅今天</option><option value="all" ${f.taskDateMode==="all"?"selected":""}>全部日期</option><option value="date" ${f.taskDateMode==="date"?"selected":""}>指定日期</option></select>${f.taskDateMode==="date"?`<input class="input" type="date" aria-label="指定作业日期" value="${esc(f.taskDate)}" onchange="App.setFilter('taskDate',this.value)">`:""}<select class="select" aria-label="筛选作业状态" onchange="App.setFilter('taskStatus',this.value)"><option value="all" ${f.taskStatus==="all"?"selected":""}>全部状态</option><option value="timeout" ${f.taskStatus==="timeout"?"selected":""}>作业超时</option><option value="overdue" ${f.taskStatus==="overdue"?"selected":""}>逾时未到仓</option>${["confirmed","arrived","unloading","completed","departed","no_show"].map(status=>`<option value="${status}" ${f.taskStatus===status?"selected":""}>${statusMap[status][0]}</option>`).join("")}</select><button class="btn small" onclick="App.clearTaskFilters()">恢复默认</button></div>${overdue?`<div class="task-overdue-notice"><span><strong>${overdue} 柜逾时未到仓</strong> · 预约时间超过 30 分钟仍未登记到仓，按德国时间判断；预约状态未改变。</span><button class="btn small" onclick="App.showOverdueTasks()">查看货柜</button></div>`:""}${warehouseTaskTable(rows,"warehouse-tasks")}</section>`}
-  function warehouseTaskTable(rows,pageKey="",variant=""){const ordered=[...rows].sort((a,b)=>{if(pageKey==="warehouse-tasks"){const today=plusDays(0),ad=slot(a.slotId)?.date||"",bd=slot(b.slotId)?.date||"",ag=ad===today?0:ad<today?1:2,bg=bd===today?0:bd<today?1:2;if(ag!==bg)return ag-bg;const ap=a.status==="departed"?1:0,bp=b.status==="departed"?1:0;if(ap!==bp)return ap-bp;if(ag===1&&ad!==bd)return bd.localeCompare(ad)}const left=slot(a.slotId),right=slot(b.slotId),byTime=`${left?.date||""} ${left?.time||""}`.localeCompare(`${right?.date||""} ${right?.time||""}`);return byTime||String(container(a.containerId)?.number||"").localeCompare(String(container(b.containerId)?.number||""))});const paged=pageKey?paginateRows(pageKey,ordered):{rows:ordered,footer:`<div class="pagination-bar"><span class="pagination-total">共 <strong>${ordered.length}</strong> 条</span></div>`};if(!ordered.length)return '<div class="empty"><strong>暂无仓库任务</strong>已通过的预约会显示在这里。</div>'+paged.footer;const canOperate=canOperateWarehouse();return `<div class="table-wrap"><table class="data-table"><thead><tr><th>预约时间</th><th>柜号</th><th>仓库 / 客户</th><th>到仓时间</th><th>卸柜开始</th><th>完成卸货</th><th>司机离场</th><th>作业时长</th><th>到仓判定</th><th>当前状态</th><th>操作</th></tr></thead><tbody>${paged.rows.map(b=>{const c=container(b.containerId),s=slot(b.slotId);return `<tr data-booking-id="${esc(b.id)}" data-box="${esc(c.id)}"><td>${cnDate(s.date)} ${s.time}${copyIcon(slotText(s))}</td><td><a href="#" onclick="App.openDetail('${c.id}','${b.id}');return false">${esc(c.number)}</a>${copyIcon(c.number)}<span class="sub">${c.size} 尺${variant?" · SKU "+esc(c.sku)+" / "+esc(c.pieces)+" 件":""}</span></td><td>${esc(warehouse(c.warehouse)?.name)}<span class="sub">${esc(c.customer)}</span></td><td data-field="arrivedAt">${esc(displayDateTime(b.arrivedAt))}</td><td data-field="unloadStartedAt">${esc(displayDateTime(b.unloadStartedAt))}</td><td data-field="completedAt">${esc(displayDateTime(b.completedAt))}</td><td data-field="driverDepartedAt">${esc(displayDateTime(b.driverDepartedAt))}</td><td><details><summary>${stageStats(b,s)[4]==="—"?"查看时长":stageStats(b,s)[4]}</summary>${durationPanel(b,s)}</details></td><td>${arrivalBadge(b)}</td><td data-field="state">${badge(b.status,b.super)}${delayTag(b)}</td><td><div class="row-actions">${canOperate&&b.status==="confirmed"?`<button class="btn small primary" onclick="App.openArrival('${b.id}')">登记到仓</button>`:""}${canOperate&&b.status==="arrived"?`<button class="btn small primary" onclick="App.openUnloadStart('${b.id}')">开始卸柜</button><button class="btn small danger" onclick="App.openCancelArrival('${b.id}')">取消到仓</button>`:""}${canOperate&&b.status==="unloading"?`<button class="btn small primary" onclick="App.openComplete('${b.id}')">完成卸货</button>`:""}${canOperate&&b.status==="completed"?`<button class="btn small primary" onclick="App.openDriverDeparture('${b.id}')">司机离场</button>`:""}<button class="btn small" onclick="App.openDetail('${c.id}','${b.id}')">详情</button></div></td></tr>`}).join("")}</tbody></table></div>${paged.footer}`}
+  function warehouseActions(b,c,canOperate){
+    return `<div class="row-actions">${canOperate&&b.status==="confirmed"?`<button class="btn small primary" onclick="App.openArrival('${b.id}')">登记到仓</button>`:""}${canOperate&&b.status==="arrived"?`<button class="btn small primary" onclick="App.openUnloadStart('${b.id}')">开始卸柜</button><button class="btn small danger" onclick="App.openCancelArrival('${b.id}')">取消到仓</button>`:""}${canOperate&&b.status==="unloading"?`<button class="btn small primary" onclick="App.openComplete('${b.id}')">完成卸货</button>`:""}${canOperate&&b.status==="completed"?`<button class="btn small primary" onclick="App.openDriverDeparture('${b.id}')">司机离场</button>`:""}<button class="btn small" onclick="App.openDetail('${c.id}','${b.id}')">详情</button></div>`;
+  }
+  function timelineRows(rows,s){
+    const op=canOperateWarehouse();
+    return [...rows].sort((a,b)=>container(a.containerId).number.localeCompare(container(b.containerId).number)).map(b=>{
+      const c=container(b.containerId);
+      return `<article class="v25-event" data-box="${esc(c.id)}" data-booking-id="${esc(b.id)}">
+        <div><strong>${esc(c.number)}</strong>${copyIcon(c.number)}<span class="sub">${esc(c.customer)} · ${esc(customer(c.customer)?.name)}</span></div>
+        <div>${esc(c.size)} 尺<span class="sub">SKU ${esc(c.sku)} / ${esc(c.pieces)} 件</span></div>
+        <div data-field="arrivedAt">${arrivalBadge(b)}<span class="sub">${b.arrivedAt?esc(displayDateTime(b.arrivedAt)):"尚未到仓"}</span></div>
+        <div data-field="state">${badge(b.status,b.super)}${delayTag(b)}</div>
+        ${warehouseActions(b,c,op)}
+        <details><summary>查看作业时长</summary>${durationPanel(b,s)}</details></article>`;
+    }).join("");
+  }
+  function warehouseTaskTable(rows,pageKey=""){const ordered=[...rows].sort((a,b)=>{if(pageKey==="warehouse-tasks"){const today=plusDays(0),ad=slot(a.slotId)?.date||"",bd=slot(b.slotId)?.date||"",ag=ad===today?0:ad<today?1:2,bg=bd===today?0:bd<today?1:2;if(ag!==bg)return ag-bg;const ap=a.status==="departed"?1:0,bp=b.status==="departed"?1:0;if(ap!==bp)return ap-bp;if(ag===1&&ad!==bd)return bd.localeCompare(ad)}const left=slot(a.slotId),right=slot(b.slotId),byTime=`${left?.date||""} ${left?.time||""}`.localeCompare(`${right?.date||""} ${right?.time||""}`);return byTime||String(container(a.containerId)?.number||"").localeCompare(String(container(b.containerId)?.number||""))});const paged=pageKey?paginateRows(pageKey,ordered):{rows:ordered,footer:`<div class="pagination-bar"><span class="pagination-total">共 <strong>${ordered.length}</strong> 条</span></div>`};if(!ordered.length)return '<div class="empty"><strong>暂无仓库任务</strong>已通过的预约会显示在这里。</div>'+paged.footer;const canOperate=canOperateWarehouse();return `<div class="table-wrap"><table class="data-table"><thead><tr><th>预约时间</th><th>柜号</th><th>仓库 / 客户</th><th>到仓时间</th><th>卸柜开始</th><th>完成卸货</th><th>司机离场</th><th>作业时长</th><th>到仓判定</th><th>当前状态</th><th>操作</th></tr></thead><tbody>${paged.rows.map(b=>{const c=container(b.containerId),s=slot(b.slotId);return `<tr data-booking-id="${esc(b.id)}" data-box="${esc(c.id)}"><td>${cnDate(s.date)} ${s.time}${copyIcon(slotText(s))}</td><td><a href="#" onclick="App.openDetail('${c.id}','${b.id}');return false">${esc(c.number)}</a>${copyIcon(c.number)}<span class="sub">${c.size} 尺</span></td><td>${esc(warehouse(c.warehouse)?.name)}<span class="sub">${esc(c.customer)}</span></td><td data-field="arrivedAt">${esc(displayDateTime(b.arrivedAt))}</td><td data-field="unloadStartedAt">${esc(displayDateTime(b.unloadStartedAt))}</td><td data-field="completedAt">${esc(displayDateTime(b.completedAt))}</td><td data-field="driverDepartedAt">${esc(displayDateTime(b.driverDepartedAt))}</td><td><details><summary>${stageStats(b,s)[4]==="—"?"查看时长":stageStats(b,s)[4]}</summary>${durationPanel(b,s)}</details></td><td>${arrivalBadge(b)}</td><td data-field="state">${badge(b.status,b.super)}${delayTag(b)}</td><td>${warehouseActions(b,c,canOperate)}</td></tr>`}).join("")}</tbody></table></div>${paged.footer}`}
   function exportRows(rows,name){const header=["预约时间","柜号","客户代码","客户名称","仓库","到仓时间","卸柜开始时间","卸货完成时间","司机离场时间","到仓状态","到仓备注","卸柜开始备注","卸货完成备注","司机离场备注",...durationNames.map(n=>n+"(分钟)")],csv=[header,...rows.map(b=>{const c=container(b.containerId),s=slot(b.slotId),state=arrivalState(b);return [`${s?.date||""} ${s?.time||""}`,c?.number||"",c?.customer||"",customer(c?.customer)?.name||"",warehouse(c?.warehouse)?.name||"",b.arrivedAt?displayDateTime(b.arrivedAt):"",b.unloadStartedAt?displayDateTime(b.unloadStartedAt):"",b.completedAt?displayDateTime(b.completedAt):"",b.driverDepartedAt?displayDateTime(b.driverDepartedAt):"",state==="normal"?"正常到仓":state==="abnormal"?"异常到仓":"未到仓",b.arrivalNote||"",b.unloadStartNote||"",b.completionNote||"",b.departureNote||"",...Dispatch.duration(b,s).map(x=>x??"—")]})].map(row=>row.map(v=>`"${String(v).replaceAll('"','""')}"`).join(",")).join("\r\n");const blob=new Blob(["\ufeff"+csv],{type:"text/csv;charset=utf-8"}),a=document.createElement("a");a.href=URL.createObjectURL(blob);a.download=name;a.click();URL.revokeObjectURL(a.href);toast("明细已导出，可直接用 Excel 打开")}
   function exportMonth(){const prefix=selectedCalendarMonth(),wid=session.filters.warehouse,rows=data.bookings.filter(b=>{const s=slot(b.slotId),c=container(b.containerId);return ["confirmed","arrived","unloading","completed","departed","no_show"].includes(b.status)&&isContainerVisible(c)&&canAccessWarehouse(c?.warehouse)&&s?.date.startsWith(prefix)&&(wid==="all"||c?.warehouse===wid)});exportRows(rows,`仓库预约明细-${prefix}.csv`)}
   function exportTasks(){exportRows(filteredTaskRows(),"仓库作业明细-筛选结果.csv")}
@@ -1135,7 +1184,7 @@
   function markCompleted(id){return submitWorkflowAction(id,"completed")}
   function openDriverDeparture(id){openWorkflowAction(id,"departed")}
   function markDriverDeparted(id){return submitWorkflowAction(id,"departed")}
-  function openDetail(containerId,bookingId){drawerReturnFocus=document.activeElement;const c=container(containerId),b=[...data.bookings].reverse().find(x=>x.containerId===containerId&&(!bookingId||x.id===bookingId)),s=b?slot(b.slotId):null,el=$("#drawer");if(!c||!canAccessWarehouse(c.warehouse))return toast("当前账号没有该仓库的查看权限");el.innerHTML=`<aside class="drawer" role="dialog" aria-modal="true"><header class="drawer-head"><div><h2>${esc(c.number)}${copyIcon(c.number)}</h2><span>${c.size} 尺 · ${esc(customer(c.customer)?.name)}</span></div><button class="close icon-btn" type="button" aria-label="关闭详情" title="关闭" onclick="App.closeDrawer()">${uiIcon("close")}</button></header><div class="drawer-body"><div class="detail-grid"><div class="detail"><span>仓库</span><strong>${esc(warehouse(c.warehouse)?.name)}${copyIcon(warehouse(c.warehouse)?.name)}</strong></div><div class="detail"><span>客户代码</span><strong>${esc(c.customer)}${copyIcon(c.customer)}</strong></div><div class="detail"><span>参考号</span><strong>${esc(c.reference)}${copyIcon(c.reference)}</strong></div><div class="detail"><span>SKU / 件数</span><strong>${c.sku} / ${c.pieces}</strong></div><div class="detail"><span>预约状态</span><strong>${b?badge(b.status,b.super):"待预约"}</strong></div><div class="detail"><span>预约编号</span><strong>${esc(b?.id||"—")}${copyIcon(b?.id)}</strong></div><div class="detail"><span>预约时间</span><strong>${copyIcon(s&&slotText(s))}${s?`${cnDateLong(s.date)} ${s.time}`:"—"}</strong></div><div class="detail"><span>到仓时间</span><strong>${esc(displayDateTime(b?.arrivedAt))}<span class="sub">${esc(b?.arrivedBy||"")}${b?.arrivalNote?` · ${esc(b.arrivalNote)}`:""}</span></strong></div><div class="detail"><span>到仓状态</span><strong>${b?arrivalBadge(b):"—"}</strong></div><div class="detail"><span>卸柜开始</span><strong>${esc(displayDateTime(b?.unloadStartedAt))}<span class="sub">${esc(b?.unloadStartedBy||"")}${b?.unloadStartNote?` · ${esc(b.unloadStartNote)}`:""}</span></strong></div><div class="detail"><span>完成卸货</span><strong>${esc(displayDateTime(b?.completedAt))}<span class="sub">${esc(b?.completedBy||"")}${b?.completionNote?` · ${esc(b.completionNote)}`:""}</span></strong></div><div class="detail"><span>司机离场</span><strong>${esc(displayDateTime(b?.driverDepartedAt))}<span class="sub">${esc(b?.driverDepartedBy||"")}${b?.departureNote?` · ${esc(b.departureNote)}`:""}</span></strong></div></div>${b?.changeRequest?`<div class="notice warn">改期待审 · ${esc(slotText(slot(b.changeRequest.slotId)))}，原预约仍有效</div>`:""}${b?.reviewNote?`<div class="notice warn" style="margin-top:16px"><strong>处理意见</strong>${esc(b.reviewNote)}</div>`:""}${durationPanel(b,s)}${changesPanel(c)}<section class="history"><h3 class="section-title">处理记录</h3>${b?.history?.length?b.history.map(h=>`<div class="history-item"><b>${esc(h.title)}</b><p>${esc(h.time)} · ${esc(h.note)}</p></div>`).join(""):'<div class="empty">暂无处理记录</div>'}</section></div></aside>`;el.classList.remove("is-hidden");focusDialog(el)}
+  function openDetail(containerId,bookingId){drawerReturnFocus=document.activeElement;const c=container(containerId),b=[...data.bookings].reverse().find(x=>x.containerId===containerId&&(!bookingId||x.id===bookingId)),s=b?slot(b.slotId):null,el=$("#drawer");if(!c||!canAccessWarehouse(c.warehouse))return toast("当前账号没有该仓库的查看权限");el.innerHTML=`<aside class="drawer" role="dialog" aria-modal="true"><header class="drawer-head"><div><h2>${esc(c.number)}${copyIcon(c.number)}</h2><span>${c.size} 尺 · ${esc(customer(c.customer)?.name)}</span></div><button class="close icon-btn" type="button" aria-label="关闭详情" title="关闭" onclick="App.closeDrawer()">${uiIcon("close")}</button></header><div class="drawer-body"><div class="detail-grid"><div class="detail"><span>仓库</span><strong>${esc(warehouse(c.warehouse)?.name)}${copyIcon(warehouse(c.warehouse)?.name)}</strong></div><div class="detail"><span>客户代码</span><strong>${esc(c.customer)}${copyIcon(c.customer)}</strong></div><div class="detail"><span>参考号</span><strong>${esc(c.reference)}${copyIcon(c.reference)}</strong></div><div class="detail"><span>SKU / 件数</span><strong>${c.sku} / ${c.pieces}</strong></div><div class="detail"><span>预约状态</span><strong>${b?badge(b.status,b.super):"待预约"}</strong></div><div class="detail"><span>预约编号</span><strong>${esc(b?.id||"—")}${copyIcon(b?.id)}</strong></div><div class="detail"><span>预约时间</span><strong>${copyIcon(s&&slotText(s))}${s?`${cnDateLong(s.date)} ${s.time}`:"—"}</strong></div><div class="detail"><span>到仓时间</span><strong>${esc(displayDateTime(b?.arrivedAt))}<span class="sub">${esc(b?.arrivedBy||"")}${b?.arrivalNote?` · ${esc(b.arrivalNote)}`:""}</span></strong></div><div class="detail"><span>到仓状态</span><strong>${b?arrivalBadge(b):"—"}</strong></div><div class="detail"><span>卸柜开始</span><strong>${esc(displayDateTime(b?.unloadStartedAt))}<span class="sub">${esc(b?.unloadStartedBy||"")}${b?.unloadStartNote?` · ${esc(b.unloadStartNote)}`:""}</span></strong></div><div class="detail"><span>完成卸货</span><strong>${esc(displayDateTime(b?.completedAt))}<span class="sub">${esc(b?.completedBy||"")}${b?.completionNote?` · ${esc(b.completionNote)}`:""}</span></strong></div><div class="detail"><span>司机离场</span><strong>${esc(displayDateTime(b?.driverDepartedAt))}<span class="sub">${esc(b?.driverDepartedBy||"")}${b?.departureNote?` · ${esc(b.departureNote)}`:""}</span></strong></div></div>${b?.changeRequest?`<div class="notice warn">改期待审 · ${esc(slotText(slot(b.changeRequest.slotId)))}，原预约仍有效</div>`:""}${b?.reviewNote?`<div class="notice warn" style="margin-top:16px"><strong>处理意见</strong>${esc(b.reviewNote)}</div>`:""}${durationPanel(b,s)}${b?.status==="no_show"?trackPanel(Dispatch.tracks(data.bookings.filter(x=>x.containerId===c.id&&canAccessWarehouse(slot(x.slotId)?.warehouse)),new Map(data.slots.map(x=>[x.id,x]))).get(b.id),b):""}${changesPanel(c)}<section class="history"><h3 class="section-title">处理记录</h3>${b?.history?.length?b.history.map(h=>`<div class="history-item"><b>${esc(h.title)}</b><p>${esc(h.time)} · ${esc(h.note)}</p></div>`).join(""):'<div class="empty">暂无处理记录</div>'}</section></div></aside>`;el.classList.remove("is-hidden");focusDialog(el)}
   function downloadTemplate(){downloadXlsxTemplate("货柜批量导入模板.xlsx","批量导入货柜",[["仓库代码","柜号","货柜尺寸","参考号","SKU数量","件数","客户代码"],["WH01","MSCU-123456",40,"REF-001",20,500,"ALP-001"]],[14,20,12,18,12,12,16]);toast("XLSX 货柜模板已下载")}
   function openImport(){const body=`<div class="notice"><strong>Excel 导入</strong>请使用 XLSX 模板。必填：仓库代码、柜号、货柜尺寸、参考号、SKU数量、件数、客户代码。任意一行错误时整批不会录入。</div><div class="form-grid" style="margin-top:18px"><div class="field wide"><label>上传填写后的 XLSX *</label><input id="import-file" class="input" type="file" accept=".xlsx,application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"></div></div>`;openModal("批量导入货柜",body,`<button class="btn" onclick="App.downloadTemplate()">下载 XLSX 模板</button><button class="btn primary" onclick="App.importContainersXlsx()">开始导入</button>`)}
   async function importContainersXlsx(){if(recordWritePending||stateDirty||stateWritePromise||syncBlockedByConflict)return toast("请先完成当前同步");const file=$("#import-file")?.files[0];if(!file)return fieldError("#import-file","请先选择 XLSX 文件");let sheetRows;try{sheetRows=await readXlsxRows(file,["仓库代码","柜号","货柜尺寸","参考号","SKU数量","件数","客户代码"])}catch(error){const body=`<div class="notice warn"><strong>本次导入已取消</strong>${esc(error.message||"Excel 文件读取失败")}</div>`;openModal("导入失败：请修正文件",body,`<button class="btn primary" onclick="App.closeModal()">知道了</button>`);return}if(!sheetRows.length){toast("文件中没有可导入数据");return}const rows=[],errors=[],existingNumbers=new Set(data.containers.filter(c=>!c.cancelled).map(c=>normalizeContainerNumber(c.number))),fileNumbers=new Map();sheetRows.forEach(({rowNumber,columns})=>{const [rawWh,rawNumber,rawSize,rawReference,rawSku,rawPieces,rawCust]=columns,wh=sheetText(rawWh),number=normalizeContainerNumber(sheetText(rawNumber)),size=sheetText(rawSize),reference=sheetText(rawReference),sku=Number(sheetText(rawSku)),pieces=Number(sheetText(rawPieces)),cust=sheetText(rawCust),rowErrors=[];if(!number)rowErrors.push("柜号不能为空");else if(existingNumbers.has(number))rowErrors.push(`柜号 ${number} 已存在于系统`);else if(fileNumbers.has(number))rowErrors.push(`柜号 ${number} 与第 ${fileNumbers.get(number)} 行重复`);else fileNumbers.set(number,rowNumber);const whRecord=warehouse(wh);if(!whRecord)rowErrors.push(`仓库代码 ${wh||"（空）"} 不存在`);else if(!whRecord.active)rowErrors.push(`仓库代码 ${wh} 已停用`);const customerRecord=customer(cust);if(!customerRecord)rowErrors.push(`客户代码 ${cust||"（空）"} 不存在`);else if(!customerRecord.active)rowErrors.push(`客户代码 ${cust} 已停用`);if(!["20","40","45"].includes(size))rowErrors.push("货柜尺寸只能是 20、40 或 45");if(!reference)rowErrors.push("参考号不能为空");if(!Number.isInteger(sku)||sku<1)rowErrors.push("SKU 数量必须是大于 0 的整数");if(!Number.isInteger(pieces)||pieces<1)rowErrors.push("件数必须是大于 0 的整数");if(rowErrors.length)errors.push(`第 ${rowNumber} 行：${rowErrors.join("；")}`);else rows.push({id:uid("C"),createdAt:nowText(),number,size,reference,sku,pieces,customer:cust,warehouse:wh})});if(errors.length){log("批量导入失败",`${errors.length} 行数据有误，未写入任何货柜`);save();const body=`<div class="notice warn"><strong>本次导入已取消</strong>发现 ${errors.length} 行错误。为避免部分数据写入，文件内所有货柜均未录入。</div><div class="import-errors" style="margin-top:16px;max-height:360px;overflow:auto">${errors.map(message=>`<p style="margin:0 0 10px">${esc(message)}</p>`).join("")}</div>`;openModal("导入失败：请修正文件",body,`<button class="btn primary" onclick="App.closeModal()">知道了</button>`);return}if(recordWritePending||stateDirty||stateWritePromise||syncBlockedByConflict)return toast("请先完成当前同步");data.containers.push(...rows);log("批量导入",`成功 ${rows.length}，失败 0`);return confirmSharedSave(`导入完成：成功录入 ${rows.length} 个货柜`)}
@@ -1412,9 +1461,16 @@
       item.classList.add("v25-pick");item.scrollIntoView({block:"nearest"});
     };
   }
+  function openBatchResult(button,history){
+    const input=$("#v25-input");
+    if(input){
+      session.batchReturn={text:input.value,filters:["status","warehouse","customer"].map(k=>$("#v25-"+k)?.value),top:$(".modal-body")?.scrollTop};
+    }
+    closeModal();if(history)openAuditTimeline(button.value);else openDetail(button.value,button.dataset.bid);
+  }
   function hitActions(c,b){
-    return `<button class="btn small" value="${esc(c.id)}" data-bid="${esc(b?.id)}" onclick="App.closeModal();App.openDetail(this.value,this.dataset.bid)">详情</button>
-      <button class="btn small" value="${esc(c.number)}" onclick="App.closeModal();App.openAuditTimeline(this.value)">历史流水</button>`;
+    return `<button class="btn small" value="${esc(c.id)}" data-bid="${esc(b?.id)}" onclick="App.openBatchResult(this,false)">详情</button>
+      <button class="btn small" value="${esc(c.number)}" onclick="App.openBatchResult(this,true)">历史流水</button>`;
   }
   function lookupBoxes(q,page=0){
     const exact=Dispatch.normalize(q),cal=session.lookupCalendar,el=$("#lookup-rows");
@@ -1430,7 +1486,7 @@
       if(!matched&&cal)continue;
       const hits=bookings.filter(b=>Dispatch.normalize(b.id).includes(exact));
       if(!matched&&!hits.length)continue;
-      const targets=cal?bookings.filter(canLocate):hits.length?hits:[bookingForContainer(c.id)||bookings.at(-1)];
+      const targets=cal?bookings.filter(canLocate):hits.length&&!matched?hits:[bookings.findLast(b=>activeStatuses.includes(b.status))||bookings.at(-1)];
       for(const b of targets)rows.push({c,b,exact:fields.includes(exact)||Dispatch.normalize(b?.id)===exact});
     }
     rows.sort((a,b)=>Number(b.exact)-Number(a.exact)||slotText(slot(a.b?.slotId)).localeCompare(slotText(slot(b.b?.slotId))));
@@ -1831,6 +1887,136 @@
     return `<div class="v23-strip"><b>今日零点爽约 ${missed}</b><span>今日异常到仓 ${abnormal}</span><span>当前超时 ${list.filter(b=>timeoutFor(b)).length}</span>
       <button class="btn small" onclick="App.go('reports')">查看报表</button></div>`;
   }
+  // The follow-up panel reads its own revisioned records only on entry or refresh.
+  const issueNames={confirmed:"逾时未到仓",abnormal:"异常到仓",miss:"爽约",arrived:"等待卸柜超时",unloading:"卸货超时",completed:"等待离场超时",reject:"改期申请被拒绝"};
+  const caseNames={open:"待跟进",active:"跟进中",resolved:"已解决",closed:"已关闭"};
+  const steps={claim:"认领",note:"添加记录",resolve:"标记解决",close:"关闭事项"};
+  const caseStatus=x=>x.progress==="closed"?"closed":x.done?"resolved":x.progress||"open";
+  function caseFilters(){
+    return {site:"all",client:"all",kind:"all",status:"all",owner:"all",from:"",to:"",query:""};
+  }
+  async function loadCases(manual=false){
+    const panel=session.follow??={items:[],filters:caseFilters()};
+    if(panel.loading||panel.saving)return;
+    panel.loading=true;panel.error="";renderCases();
+    try{
+      if(manual){
+        if(health.pending||stateDirty||recordWritePending||syncBlockedByConflict)throw Error("请先处理待同步操作");
+        await refreshState();renderShell();
+      }
+      const result=await api("/api/followups");
+      if(panel!==session.follow)return;
+      if(result.base!==lastCloudUpdate)throw Error("业务数据已变化，请点击刷新跟进");
+      panel.items=result.items;panel.base=result.base;
+    }catch(e){panel.error=e.message}
+    finally{panel.loading=false;if(panel===session.follow&&session.view==="follow")renderCases()}
+  }
+  function caseRows(){
+    const panel=session.follow;
+    if(!panel||panel.base!==lastCloudUpdate)return [];
+    const f=panel.filters,bookings=new Map(data.bookings.map(b=>[b.id,b])),slots=new Map(data.slots.map(s=>[s.id,s]));
+    const visible=data.bookings.filter(b=>readableBox(container(b.containerId))&&canAccessWarehouse(slots.get(b.slotId)?.warehouse));
+    const tracks=Dispatch.tracks(visible,slots);
+    const result=[];
+    for(const x of panel.items){
+      const b=bookings.get(x.bookingId),s=slots.get(b?.slotId),c=container(x.containerId);
+      if(!s||s.warehouse!==x.warehouse||!canAccessWarehouse(s.warehouse)||!readableBox(c)||b.containerId!==c.id)continue;
+      const progress=caseStatus(x);
+      if(f.site!=="all"&&f.site!==s.warehouse||f.client!=="all"&&f.client!==c.customer||
+         f.kind!=="all"&&f.kind!==x.kind||f.status!=="all"&&f.status!==progress||
+         f.owner!=="all"&&f.owner!==(x.owner?.id||"_")||f.from&&s.date<f.from||f.to&&s.date>f.to||
+         !Dispatch.normalize(c.number).includes(Dispatch.normalize(f.query)))continue;
+      result.push({x,b,c,s,progress,track:x.kind==="miss"?tracks.get(b.id):null});
+    }
+    const order=Object.keys(caseNames);
+    return result.sort((a,b)=>order.indexOf(a.progress)-order.indexOf(b.progress)||slotText(b.s).localeCompare(slotText(a.s)));
+  }
+  function changeCases(k,v){
+    const panel=session.follow;if(!panel)return;
+    if(k==="reset")panel.filters=caseFilters();else panel.filters[k]=v;
+    session.pages.follow=1;renderCases();
+  }
+  function renderCases(){
+    const panel=session.follow;
+    setHeader("异常跟进","按计划预约日期筛选 · 跟进不改变预约和作业状态",`<button class="btn" onclick="App.loadCases(true)">刷新跟进</button><button class="btn primary" onclick="App.exportCases()">导出跟进</button>`);
+    if(!panel)return loadCases();
+    if(panel.base&&panel.base!==lastCloudUpdate&&!panel.loading&&!panel.error)return loadCases();
+    if(panel.loading){$("#view").innerHTML='<section class="panel empty">正在读取跟进记录…</section>';return}
+    if(panel.error||panel.base!==lastCloudUpdate){
+      $("#view").innerHTML=`<div class="notice warn">${esc(panel.error||"预约数据已更新，请刷新跟进")} <button class="btn small" onclick="App.loadCases(true)">刷新跟进</button></div>`;return;
+    }
+    const f=panel.filters,rows=caseRows(),paged=paginateRows("follow",rows);
+    const select=(key,name,values)=>`<select class="select" aria-label="${name}" onchange="App.changeCases('${key}',this.value)">${options(values.map(([value,label])=>({value,label})),f[key],"全部"+name)}</select>`;
+    const owners=new Map([["_","未认领"]]);for(const x of panel.items)if(x.owner)owners.set(x.owner.id,x.owner.name);
+    $("#view").innerHTML=`<section class="panel">
+      <div class="toolbar v25-filters">
+        <input class="input" type="search" aria-label="筛选柜号" placeholder="搜索柜号，回车查询" value="${esc(f.query)}" onchange="App.changeCases('query',this.value)">
+        ${select("site","仓库",accessibleWarehouses().filter(w=>w.active).map(w=>[w.id,w.name]))}
+        ${select("client","客户",data.customers.filter(c=>c.active).map(c=>[c.code,c.code+" · "+c.name]))}
+        ${select("kind","异常",Object.entries(issueNames))}
+        ${select("status","状态",Object.entries(caseNames))}
+        ${select("owner","跟进人",[...owners])}
+        ${["from","to"].map((k,i)=>`<label>${i?"至":"从"} <input class="input" type="date" value="${esc(f[k])}" onchange="App.changeCases('${k}',this.value)"></label>`).join("")}
+        <button class="btn small" onclick="App.changeCases('reset')">重置</button>
+      </div>
+      <div class="v25-summary">${Object.entries(caseNames).map(([k,name])=>`<span>${name} <strong>${rows.filter(r=>r.progress===k).length}</strong></span>`).join("")}</div>
+      ${f.to&&f.from>f.to?'<div class="notice warn">结束日期不能早于开始日期</div>':""}
+      ${!rows.length?'<div class="empty">暂无匹配事项</div>':`<div class="table-wrap"><table class="data-table"><thead><tr><th>预约时间</th><th>柜号</th><th>仓库 / 客户</th><th>异常类型</th><th>跟进状态</th><th>跟进人</th><th>最近记录</th><th>操作</th></tr></thead>
+        <tbody>${paged.rows.map(({x,b,c,s,progress,track})=>`<tr data-box="${esc(c.id)}"><td>${esc(slotText(s))}</td>
+          <td><strong>${esc(c.number)}</strong>${copyIcon(c.number)}<span class="sub">${esc(b.id)}</span></td>
+          <td>${esc(warehouse(s.warehouse)?.name)}<span class="sub">${esc(c.customer)}</span></td>
+          <td><span class="badge ${["open","active"].includes(progress)?"wait":"neutral"}">${issueNames[x.kind]}</span>${track?`<span class="sub">${track.label} · ${track.list.length} 次重新申请</span>`:""}</td>
+          <td><span class="badge ${({open:"wait",active:"info",resolved:"ok",closed:"neutral"})[progress]}">${caseNames[progress]}</span></td><td>${esc(x.owner?.name||"未认领")}</td>
+          <td>${esc(x.history?.[0]?.time||"—")}</td><td><button class="btn small" value="${esc(x.key)}" onclick="App.openCase(this.value)">跟进详情</button></td></tr>`).join("")}</tbody></table></div>`}${paged.footer}</section>`;
+  }
+  function trackPanel(track,b){
+    if(!track)return "";
+    return `<section class="history"><h3 class="section-title">爽约追踪 · ${track.label}</h3>
+      <p>原预约 ${esc(slotText(slot(b.slotId)))} · 爽约判定 ${esc(b.missedAt||"—")}</p>
+      <p>重新申请 ${track.list.length} 次 · 首次有效申请间隔 ${track.minutes==null?"—":track.minutes+" 分钟"} · 最终到仓 ${esc(track.arrival||"—")}</p>
+      ${track.list.map(x=>`<div class="history-item"><b>${esc(slotText(slot(x.slotId)))}</b> ${badge(x.status,x.super)}<p>申请 ${esc(x.createdAt||"—")} · ${esc(x.id)}</p></div>`).join("")}</section>`;
+  }
+  function openCase(key){
+    const row=caseRows().find(r=>r.x.key===key);
+    if(!row)return toast("请先刷新跟进列表");
+    const {x,b,c,s,progress,track}=row;
+    const actions=progress==="closed"?[]:progress==="resolved"?["note","close"]:["claim","note","resolve"];
+    openReadOnlyDrawer(c.number+" · "+issueNames[x.kind],`<p>${esc(warehouse(s.warehouse).name)} · ${esc(c.customer)} · ${esc(slotText(s))}</p>
+      <div class="v23-strip">${badge(b.status,b.super)}${hitActions(c,b)}</div>
+      ${trackPanel(track,b)}
+      <h3 class="section-title">${caseNames[progress]} · ${esc(x.owner?.name||"未认领")}</h3>
+      ${x.done?'<p class="sub">原异常条件已解除，保留已有跟进记录。</p>':""}
+      ${actions.length?`<textarea class="input" id="case-note" maxlength="500" placeholder="跟进备注（可选）" aria-label="跟进备注"></textarea>
+      <div class="row-actions">${actions.map(a=>`<button class="btn small" type="button" data-action="${a}" value="${esc(x.key)}" onclick="App.saveCase(this.value,this.dataset.action)">${a==="claim"&&x.owner?"重新认领":steps[a]}</button>`).join("")}</div><p id="case-error" role="alert"></p>`:""}
+      <section class="history"><h3 class="section-title">跟进记录</h3>${(x.history||[]).map(h=>`<div class="history-item"><b>${steps[h.action]} · ${esc(h.actor.name)}</b><p>${esc(h.time)} ${esc(h.note)}</p></div>`).join("")||'<p class="sub">尚无人工记录</p>'}</section>`);
+  }
+  async function saveCase(key,action){
+    const panel=session.follow,field=$("#case-note");
+    if(!field||!panel||panel.saving)return;
+    const x=panel.items.find(item=>item.key===key);
+    if(!x||panel.base!==lastCloudUpdate)return toast("请先刷新跟进列表");
+    const note=field.value.trim();
+    if(action==="note"&&!note)return toast("请先输入跟进内容");
+    if(action==="claim"&&x.owner&&x.owner.id!==session.user.id&&!confirm("该事项已由其他人认领，确认接手？"))return;
+    if(action==="close"&&!confirm("关闭后将保留历史且不可继续填写，确认关闭？"))return;
+    panel.saving=true;field.disabled=true;
+    const buttons=$$("#drawer [data-action]");buttons.forEach(el=>el.disabled=true);
+    const user=session.user;
+    try{
+      const result=await api("/api/followups",{method:"PATCH",body:JSON.stringify({key,rev:x.rev||"",base:panel.base,action,note})});
+      if(panel!==session.follow||session.user?.id!==user.id)return;
+      Object.assign(x,result.row);if(session.view==="follow")renderCases();
+      if(field.isConnected)openCase(key);toast("跟进已保存");
+    }catch(e){if(field.isConnected)$("#case-error").textContent=e.message+"，请核对后重试";else toast(e.message)}
+    finally{panel.saving=false;field.disabled=false;buttons.forEach(el=>el.disabled=false)}
+  }
+  function exportCases(){
+    if(session.follow?.error||session.follow?.loading)return toast("请先刷新跟进列表");
+    sheet("异常跟进",["柜号","预约编号","仓库","客户","计划时间","异常","跟进状态","跟进人","最近跟进","跟进记录","爽约后续","重新申请次数","下次预约","申请间隔(分)","最终到仓"],
+      caseRows().map(({x,b,c,s,progress,track})=>[c.number,b.id,warehouse(s.warehouse).name,c.customer,slotText(s),issueNames[x.kind],caseNames[progress],x.owner?.name,x.history?.[0]?.time,
+        (x.history||[]).map(h=>[h.time,h.actor.name,steps[h.action],h.note].join(" ")).join("\n").slice(0,32767),
+        track?.label,track?.list.length,track?.next&&slotText(track.next),track?.minutes,track?.arrival]));
+  }
   function openTimers(id){
     if(!isIT()||!warehouse(id))return;
     const w=warehouse(id),t=w.timers||Fulfillment.defaults;
@@ -1934,7 +2120,7 @@
       e.preventDefault();if($("#modal").classList.contains("is-hidden")&&$("#drawer").classList.contains("is-hidden"))openLookup();
     }
   });
-  Object.assign(window.App,{checkCloud,copyValue,openBatchLookup,queryBatch,locateBooking,switchCalendar,showSlot,clearReviewFilters,changeReport,exportReports,openTimers,saveTimers,openMessages,messageTab,readAllMessages,useMessage,hideMessagePop,openSlotCopy,previewCopy,applyCopy,generateDates,downloadBookingErrors,openLookup,lookupBoxes,openTodos,pickRecommendation,openMove,submitMove,decideMove,clearTaskFilters,showOverdueTasks});
+  Object.assign(window.App,{openBatchResult,loadCases,openCase,saveCase,changeCases,exportCases,checkCloud,copyValue,openBatchLookup,queryBatch,locateBooking,switchCalendar,showSlot,clearReviewFilters,changeReport,exportReports,openTimers,saveTimers,openMessages,messageTab,readAllMessages,useMessage,hideMessagePop,openSlotCopy,previewCopy,applyCopy,generateDates,downloadBookingErrors,openLookup,lookupBoxes,openTodos,pickRecommendation,openMove,submitMove,decideMove,clearTaskFilters,showOverdueTasks});
   $("#modal").addEventListener("keydown",trapDialogTab);$("#drawer").addEventListener("keydown",trapDialogTab);
   $("#sync-retry").addEventListener("click",checkCloud);
   $("#sync-status").addEventListener("click",openSyncDiagnostics);

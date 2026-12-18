@@ -78,7 +78,7 @@ test("calendar detail shows the next operation immediately for each saved status
     esc: (value) => String(value ?? ""),
   };
   const tableCode = source.split(/\r?\n/).find((line) => line.startsWith("  function warehouseTaskTable("));
-  runInNewContext(tableCode + section("  function openCalendarDayDrawer(", "  function renderAfterWarehouseWorkflow(") + "; openCalendarDayDrawer('2026-12-09',[booking],{focus:false})", context);
+  runInNewContext(section("  function warehouseActions(", "  function timelineRows(") + tableCode + section("  function openCalendarDayDrawer(", "  function renderAfterWarehouseWorkflow(") + "; openCalendarDayDrawer('2026-12-09',[booking],{focus:false})", context);
   for(const [status, expected] of [["confirmed", "登记到仓"], ["arrived", "开始卸柜"], ["unloading", "完成卸货"], ["completed", "司机离场"]]){
     booking.status = status;
     context.refreshVisibleCalendarDay("BK-1");

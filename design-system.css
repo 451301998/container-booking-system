@@ -424,3 +424,38 @@ svg{flex:none}
 [data-flash=orange]{--tint:#ffe2be}[data-flash=red]{--tint:#ffd9d7}
 @keyframes v25Flash{0%,58%{background-color:var(--tint)}}
 @media(prefers-reduced-motion:reduce){[data-flash]{animation:none;background-color:var(--tint)}}
+
+.v25-summary{display:flex;align-items:center;gap:12px 24px;padding:12px 16px;flex-wrap:wrap;border-block:1px solid #e8ecf1;font-size:13px;color:#536174}
+.v25-summary strong{font-size:18px;font-weight:600;color:#253b54}
+.toolbar.v25-filters{display:flex;gap:8px;flex-wrap:wrap}
+.toolbar.v25-filters :is(.input,.select){max-width:196px}
+.toolbar.v25-filters label{display:flex;gap:8px;align-items:center}
+#case-note{min-height:100px;margin:12px 0}
+#case-error{color:#b42318}
+#drawer .history-item{overflow-wrap:anywhere}
+
+.v25-event{display:grid;grid-template-columns:minmax(145px,1fr) minmax(118px,1fr) minmax(144px,1fr) minmax(108px,.8fr) auto;align-items:center;gap:6px 12px;padding:12px 16px;font-size:13px;border-bottom:1px solid #e8ecf1}
+.v25-event strong{font-size:15px;letter-spacing:.2px}
+.v25-event .sub{display:block;padding-left:0;overflow-wrap:anywhere}
+.v25-event .row-actions{justify-content:flex-end}
+.v25-event details{grid-column:1/-1}
+.v25-event summary{color:#345ba0;cursor:pointer;font-size:12px}
+.v25-event:hover{background:#f7f9fc}
+#message-pop:not([hidden]):has(~.toast.show){bottom:98px}
+body:has(#message-pop:not([hidden])) #v25-notice{bottom:196px}
+body:has(.toast.show):not(:has(#message-pop:not([hidden]))) #v25-notice{bottom:102px}
+@media(min-width:1101px){
+.topbar .page-actions:has(.v25-mode){max-width:78%}
+.signature-calendar-toolbar:has(.v25-mode) .signature-calendar-warehouse{width:180px}
+}
+@media(max-width:1320px){
+.v25-event{grid-template-columns:repeat(2,minmax(0,1fr))}
+.v25-event .row-actions{grid-column:1/-1;justify-content:flex-start}
+}
+@media(max-width:760px){
+.toolbar.v25-filters{display:grid;grid-template-columns:repeat(2,minmax(0,1fr))}
+.toolbar.v25-filters :is(.select,.input){min-width:0;width:100%;max-width:none}
+.v25-event{padding:10px;gap:10px}
+.v25-event .btn{min-height:44px}
+.v25-week th .btn{min-height:44px}
+}
