@@ -58,15 +58,119 @@
   }
   function clearPendingDraft(){if(session.user)localStorage.removeItem(pendingKey())}
   const API_ORIGIN=location.hostname.endsWith(".app.tcloudbase.com")||location.hostname.endsWith(".tcloudbaseapp.com")?"":"https://container-booking-d6doib212e061e-1494951598.ap-shanghai.app.tcloudbase.com";
+  // A lost HTTP response is not proof that the transaction failed.
+  const health={last:null,problem:"",pending:null,checking:false,savedMs:null};
+  const quality=()=>navigator.onLine===false?"已断开":health.problem||(health.last==null?"待检测":health.last<=3000?"良好":health.last<=8000?"一般":"较慢");
+  function paintNetwork(){
+    const el=$("#v25-net");if(!el)return;
+    el.textContent=quality();el.title=health.last==null?"最近一次请求尚未完成":"最近一次云端请求 "+health.last+" ms";
+    el.dataset.slow=String(!["良好","一般","待检测"].includes(el.textContent));
+  }
+  function resetWorkspace(){
+    Object.assign(health,{last:null,problem:"",pending:null,checking:false,savedMs:null});
+    session.focusDate=null;session.calendarMode=null;session.follow=null;session.lastChanges=[];
+    lastCloudReadAt="";lastCloudWriteAt="";
+    Object.keys(syncTimings).forEach(k=>syncTimings[k]=0);
+    $("#v25-notice")?.remove();closeDrawer();closeModal();paintNetwork();
+  }
+  async function verifyPending(){
+    const job=health.pending;
+    if(!job)return;
+    if(job.token!==session.token||health.checking)throw Error("请等待同步核对完成");
+    health.checking=true;
+    try{
+      const remote=await api("/api/state/version");
+      if(job!==health.pending||job.token!==session.token)throw Error("账号或待提交内容已更改");
+      if(!remote.updatedAt||remote.updatedAt!==job.base||remote.businessDate&&job.date&&remote.businessDate!==job.date){
+        const e=Error("云端版本已更新，原操作可能已生效。已停止重试，请保留表单并核对最新数据。");
+        e.status=409;e.code="RECHECK_REQUIRED";throw e;
+      }
+    }finally{health.checking=false}
+  }
+  async function checkCloud(){
+    if(health.checking||recordWritePending||activeCloudWrites)return toast("请等待当前请求完成");
+    if(stateDirty||syncBlockedByConflict||!health.pending)return retryCloudSync();
+    const job=health.pending;
+    try{
+      await verifyPending();
+      if(health.pending!==job)return;
+      if(!$("#modal").classList.contains("is-hidden")||hasUnsavedFormFields()){
+        toast("云端版本未变，请在原表单重新确认提交");return;
+      }
+      if(!window.confirm("云端版本未变，重新提交上次未确认的操作？"))return;
+      recordWritePending=true;
+      await api(job.path,{method:job.method,body:job.body});
+      await refreshState();renderShell();render();refreshVisibleCalendarDay();
+      toast("已保存并核对最新数据");
+    }catch(error){
+      if(error.code==="RECHECK_REQUIRED"&&!hasUnsavedFormFields()&&$("#modal").classList.contains("is-hidden")){
+        try{await refreshState();renderShell();render();refreshVisibleCalendarDay();toast("已读取最新版本，未重新提交。请核对原操作结果。");return}
+        catch{toast("读取失败，保留原操作待核对");return}
+      }
+      toast(error.message,"error");
+    }finally{recordWritePending=false}
+  }
   async function api(path,options={}){
     const method=String(options.method||"GET").toUpperCase(),isWrite=!(["GET","HEAD","OPTIONS"].includes(method));
+    const versioned=isWrite&&typeof options.body==="string"&&JSON.parse(options.body)?.expectedUpdatedAt;
+    const token=session.token;
+    if(versioned&&health.pending){
+      await verifyPending();
+      if(health.pending?.path!==path||health.pending?.base!==versioned)throw Error("请先核对上一次未确认的提交");
+    }
+    const start=performance.now();
     if(isWrite)activeCloudWrites++;
     try{
-      const response=await fetch(`${API_ORIGIN}${path}`,{headers:{"Content-Type":"application/json",...(session.token?{Authorization:`Bearer ${session.token}`}:{}) ,...(options.headers||{})},...options});
-      let payload={};try{payload=await response.json()}catch{}
+      const response=await fetch(`${API_ORIGIN}${path}`,{headers:{"Content-Type":"application/json",...(session.token?{Authorization:`Bearer ${session.token}`}:{}) ,...(options.headers||{})},...options,
+        signal:options.signal||AbortSignal.timeout(30000)});
+      let payload={};try{payload=await response.json()}catch{if(response.ok)throw Error("云端响应不完整，请核对同步结果")}
       if(!response.ok){const error=new Error(payload.error||"云端服务暂时不可用");error.status=response.status;error.code=payload.code;throw error}
+      if(token===session.token){
+        health.last=Math.round(performance.now()-start);health.problem="";
+        if(versioned){
+          if(!payload?.updatedAt&&!payload?.ok)throw Error("保存结果未确认");
+          health.pending=null;health.savedMs=health.last;lastCloudWriteAt=nowText();
+        }
+      }
       return payload;
-    }finally{if(isWrite)activeCloudWrites--}
+    }catch(e){
+      if(token===session.token){
+        health.problem=e.status===401?"登录过期":e.status===403?"权限受限":e.status===409?"数据冲突":!e.status?"连接异常":e.status>=500?"服务异常":"";
+        if(versioned&&(!e.status||e.status>=500||e.status===408)){
+          health.pending={path,method,body:options.body,base:versioned,date:lastBusinessDate,token};
+          syncLabel("提交未确认，请核对");
+        }
+      }
+      throw e;
+    }finally{if(isWrite)activeCloudWrites--;paintNetwork()}
+  }
+  function markCloudChanges(before){
+    const changes=Dispatch.changes(before,data).filter(x=>{
+      const c=container(x.id);return c&&canAccessWarehouse(c.warehouse)&&warehouse(c.warehouse)?.active&&customer(c.customer)?.active;
+    });
+    if(!changes.length)return;
+    const unique=new Map(),rows=$$("[data-box]");
+    for(const x of changes){
+      unique.set(x.id+"|"+x.label,x);
+      for(const row of rows.filter(r=>r.dataset.box===x.id&&(!x.booking||!r.dataset.bookingId||r.dataset.bookingId===x.booking))){
+        const cell=row.querySelector('[data-field="'+x.field+'"]')||row;cell.dataset.flash=x.tone;
+        setTimeout(()=>{delete cell.dataset.flash},4500);
+      }
+      const b=data.bookings.find(b=>b.id===x.booking),s=slot(b?.slotId);
+      if(s){
+        const day=$$(".signature-calendar-day").find(d=>d.getAttribute("aria-label")?.startsWith(s.date));
+        if(day){day.dataset.flash=x.tone;setTimeout(()=>{delete day.dataset.flash},4500)}
+      }
+    }
+    session.lastChanges=[...unique.values()];
+    $("#v25-notice")?.remove();
+    const message=document.createElement("button");message.id="v25-notice";message.type="button";message.className="btn";
+    message.textContent=`${new Set(changes.map(x=>x.id)).size} 柜有更新 · 查看变化`;
+    message.onclick=()=>{message.remove();openReadOnlyDrawer("本次云端变化",session.lastChanges.map(x=>{
+      const c=container(x.id);if(!c||!canAccessWarehouse(c.warehouse))return "";
+      return `<p class="v23-item"><strong>${esc(c.number)}</strong> ${esc(x.label)} ${readableBox(c)?hitActions(c):"已移出清单"}</p>`;
+    }).join(""))};
+    document.body.append(message);setTimeout(()=>message.remove(),9000);
   }
   let localCacheWarningShown=false;
   function saveLocal(){
@@ -76,7 +180,7 @@
     catch{if(!localCacheWarningShown){localCacheWarningShown=true;toast("本机缓存空间不足，请等待云端显示已同步后再离开页面","warning")}}
     syncTimings.localSaveMs=Math.round(performance.now()-start);
   }
-  function syncLabel(text){syncStatusText=text;const el=$("#sync-status");if(el){el.textContent=text;el.dataset.sync=/失败|错误|冲突/.test(text)?"error":/未同步|待同步|同步中|正在|未确认/.test(text)?"pending":"ok";el.title=`最近读取：${lastCloudReadAt||"尚未成功"}；最近保存：${lastCloudWriteAt||"尚未提交"}；上次本地保存 ${syncTimings.localSaveMs}ms，序列化 ${syncTimings.serializeMs}ms，云端请求 ${syncTimings.requestMs}ms，刷新 ${syncTimings.refreshMs}ms，提交 ${(syncTimings.payloadBytes/1024).toFixed(1)} KiB`}}
+  function syncLabel(text){if(health.pending&&text==="已同步")text="上次提交未确认，请核对";syncStatusText=text;const el=$("#sync-status");if(el){$("#sync-retry").textContent=health.pending||stateDirty?"核对并重试":"刷新数据";el.textContent=text;el.dataset.sync=/失败|错误|冲突/.test(text)?"error":/未同步|待同步|同步中|正在|未确认/.test(text)?"pending":"ok";el.title=`最近读取：${lastCloudReadAt||"尚未成功"}；最近保存：${lastCloudWriteAt||"尚未提交"}；上次本地保存 ${syncTimings.localSaveMs}ms，序列化 ${syncTimings.serializeMs}ms，云端请求 ${syncTimings.requestMs}ms，刷新 ${syncTimings.refreshMs}ms，提交 ${(syncTimings.payloadBytes/1024).toFixed(1)} KiB`}}
   function scheduleCloudSave(delay=250){if(syncBlockedByConflict)return;clearTimeout(syncTimer);syncTimer=setTimeout(()=>{syncTimer=null;pushState().catch(error=>toast(`云端同步失败：${error.message}`))},delay)}
   async function pushState(){
     if(!session.user||!canEditSharedState()||!stateDirty||syncBlockedByConflict)return;
@@ -133,7 +237,7 @@
       if(payload.user){session.user=payload.user;session.role=payload.user.role}
       data=migrate(payload.state||seed());lastBusinessDate=payload.businessDate||"";data.accounts=accounts;lastCloudUpdate=payload.updatedAt||"";
       lastSyncedSerialized=JSON.stringify(sharedState());lastSyncedState=JSON.parse(lastSyncedSerialized);lastCloudReadAt=nowText();saveLocal();clearPendingDraft();
-      syncTimings.refreshMs=Math.round(performance.now()-started);syncLabel("已同步");return data;
+      health.pending=null;syncTimings.refreshMs=Math.round(performance.now()-started);syncLabel("已同步");return data;
     }catch(error){syncLabel("云端读取失败，数据可能不是最新");throw error}
     finally{suppressCloudSave=false}
   }
@@ -224,7 +328,7 @@
     }
   }
   async function pollCloudState(){
-    if(document.hidden||!session.user||syncTimer||stateDirty||stateWritePromise||syncBlockedByConflict||recordWritePending)return;
+    if(health.pending||document.hidden||!session.user||syncTimer||stateDirty||stateWritePromise||syncBlockedByConflict||recordWritePending)return;
     if(hasUnsavedFormFields()){syncLabel("编辑中，暂停云端检查");return}
     const user=session.user,readVersion=lastCloudUpdate;
     const superseded=()=>recordWritePending||session.user!==user||lastCloudUpdate!==readVersion||syncTimer||stateDirty||stateWritePromise;
@@ -235,9 +339,12 @@
       if(!newDay&&!ContainerSyncPolicy.changed(version.updatedAt,lastCloudUpdate)){lastCloudReadAt=nowText();syncLabel("已同步");return}
       const payload=await requestState();if(superseded())return;
       if(payload.user){session.user=payload.user;session.role=payload.user.role}
-      if(newDay||payload.updatedAt&&payload.updatedAt!==lastCloudUpdate){const accounts=data.accounts||[];suppressCloudSave=true;
+      if(newDay||payload.updatedAt&&payload.updatedAt!==lastCloudUpdate){if(hasUnsavedFormFields())return;const previous=data,offsets=$$("#view .table-wrap,#view .calendar-wrap").map(x=>[x.scrollTop,x.scrollLeft]),y=window.scrollY;const accounts=data.accounts||[];suppressCloudSave=true;
         data=migrate(payload.state||seed());lastBusinessDate=payload.businessDate||"";data.accounts=accounts;lastCloudUpdate=payload.updatedAt;
-        lastSyncedSerialized=JSON.stringify(sharedState());lastSyncedState=JSON.parse(lastSyncedSerialized);saveLocal();suppressCloudSave=false;renderShell();render();toast("已同步最新预约数据")}
+        lastSyncedSerialized=JSON.stringify(sharedState());lastSyncedState=JSON.parse(lastSyncedSerialized);saveLocal();suppressCloudSave=false;renderShell();render();
+        $$("#view .table-wrap,#view .calendar-wrap").forEach((x,i)=>{if(offsets[i]){x.scrollTop=offsets[i][0];x.scrollLeft=offsets[i][1]}});
+        if(y!==window.scrollY)window.scrollTo(0,y);
+        refreshVisibleCalendarDay();markCloudChanges(previous)}
       lastCloudReadAt=nowText();syncLabel("已同步");
     }catch{if(!superseded()&&!syncBlockedByConflict)syncLabel("云端读取失败，数据可能不是最新")}
     finally{suppressCloudSave=false}
@@ -258,7 +365,7 @@
     layer.querySelector("#sync-conflict-later").onclick=()=>layer.remove();
   }
   function downloadSyncDraft(){const blob=new Blob([JSON.stringify(sharedState())],{type:"application/json"}),link=document.createElement("a");link.href=URL.createObjectURL(blob);link.download=`货柜预约-未同步草稿-${nowText().replace(/[: ]/g,"-")}.json`;link.click();setTimeout(()=>URL.revokeObjectURL(link.href),1000);const discard=$("#sync-conflict-discard");if(discard)discard.disabled=false;toast("本地草稿已下载，请妥善保管")}
-  async function discardSyncConflict(){if(!window.confirm("已下载本地草稿？继续将放弃本机未同步的修改，并读取云端最新数据。"))return;try{const payload=await requestState(true),accounts=data.accounts||[];suppressCloudSave=true;data=migrate(payload.state||seed());lastBusinessDate=payload.businessDate||"";data.accounts=accounts;lastCloudUpdate=payload.updatedAt||"";lastSyncedSerialized=JSON.stringify(sharedState());lastSyncedState=JSON.parse(lastSyncedSerialized);stateDirty=false;syncBlockedByConflict=false;syncConflict=null;lastCloudReadAt=nowText();saveLocal();clearPendingDraft();$("#sync-conflict-layer")?.remove();syncLabel("已同步");renderShell();render()}catch(error){syncLabel("云端读取失败，数据可能不是最新");toast(error.message)}finally{suppressCloudSave=false}}
+  async function discardSyncConflict(){if(!window.confirm("已下载本地草稿？继续将放弃本机未同步的修改，并读取云端最新数据。"))return;try{const payload=await requestState(true),accounts=data.accounts||[];suppressCloudSave=true;data=migrate(payload.state||seed());lastBusinessDate=payload.businessDate||"";data.accounts=accounts;lastCloudUpdate=payload.updatedAt||"";lastSyncedSerialized=JSON.stringify(sharedState());lastSyncedState=JSON.parse(lastSyncedSerialized);stateDirty=false;syncBlockedByConflict=false;syncConflict=null;lastCloudReadAt=nowText();health.pending=null;saveLocal();clearPendingDraft();$("#sync-conflict-layer")?.remove();syncLabel("已同步");renderShell();render()}catch(error){syncLabel("云端读取失败，数据可能不是最新");toast(error.message)}finally{suppressCloudSave=false}}
   async function resolveSyncConflict(){
     const button=$("#sync-conflict-merge");if(button)button.disabled=true;
     try{
@@ -266,7 +373,7 @@
       const comparison=ContainerSyncPolicy.mergeSharedState(lastSyncedState||remote,sharedState(),remote);
       if(comparison.conflicts.length){syncConflict={remote,updatedAt:payload.updatedAt||"",comparison};showSyncConflict();return}
       const accounts=data.accounts||[];suppressCloudSave=true;data=migrate(comparison.state);data.accounts=accounts;
-      lastCloudUpdate=payload.updatedAt||"";lastSyncedSerialized=JSON.stringify(remote);lastSyncedState=JSON.parse(lastSyncedSerialized);
+      health.pending=null;lastCloudUpdate=payload.updatedAt||"";lastSyncedSerialized=JSON.stringify(remote);lastSyncedState=JSON.parse(lastSyncedSerialized);
       stateDirty=true;syncBlockedByConflict=false;syncConflict=null;saveLocal();persistPendingDraft();suppressCloudSave=false;
       $("#sync-conflict-layer")?.remove();await pushState();renderShell();render();toast("本地修改和云端更新已合并并保存");
     }catch(error){toast(error.message)}
@@ -278,7 +385,7 @@
   function handleVisibilityChange(){if(document.hidden){stopCloudPolling();return}checkAppVersion();if(session.user){pollCloudState();startCloudPolling()}}
   function reloadForVersion(){location.replace(cleanDocumentUrl({home:true}))}
   function hasUnsavedFormFields(){for(const field of editedFields)if(!field.isConnected)editedFields.delete(field);return editedFields.size>0}
-  function hasUnsavedWork(){return !!(stateDirty||syncTimer||stateWritePromise||syncBlockedByConflict||recordWritePending||activeCloudWrites>0||hasUnsavedFormFields())}
+  function hasUnsavedWork(){return !!(health.pending||stateDirty||syncTimer||stateWritePromise||syncBlockedByConflict||recordWritePending||activeCloudWrites>0||hasUnsavedFormFields())}
   function showUpdatePrompt(version){
     if(updatePromptVisible)return;updatePromptVisible=true;deferredUpdateVersion="";let seconds=30;
     const layer=document.createElement("div");layer.id="app-update-layer";layer.className="app-update-layer";
@@ -369,7 +476,7 @@
   function clearError(id){const e=$(id);if(!e)return;e.classList.remove("input-invalid");e.closest(".field")?.querySelector(".field-error")?.remove()}
   function fieldError(id,msg){const e=$(id);if(e){clearError(id);e.classList.add("input-invalid");const p=document.createElement("span");p.className="field-error";p.textContent=msg;e.closest(".field")?.appendChild(p);e.focus()}toast(msg);return false}
   const val=id=>$(id)?.value?.trim()||"";
-  function showLogin(){resetMessages();session.bookingFailures=null;session.batchErrorRows=null;session.batchBookingPreview=null;$("#app").classList.add("is-hidden");$("#login-screen").classList.remove("is-hidden");$("#login-screen").innerHTML=`<section class="login-card-wrap login-only"><div class="login-card"><div class="login-brand"><span class="brand-mark" aria-hidden="true">${uiIcon("container")}</span><strong>货柜预约调度台</strong></div><div class="login-eyebrow">LOGISTICS CONTROL PLATFORM · SIGNATURE EDITION</div><h2>登录工作台</h2><p>使用已分配的账号进入货柜预约系统。</p><div class="login-fields"><div class="field"><label for="login-account">账号</label><input id="login-account" class="input" placeholder="请输入账号" autocomplete="username" onkeydown="if(event.key==='Enter') App.login()"></div><div class="field"><label for="login-password">密码</label><div class="password-field"><input id="login-password" class="input" type="password" placeholder="请输入密码" autocomplete="current-password" onkeydown="if(event.key==='Enter') App.login()"><button class="password-toggle icon-btn" type="button" aria-label="显示密码" title="显示密码" onclick="App.togglePassword()">${uiIcon("eye")}</button></div></div></div><button class="btn primary login-btn" onclick="App.login()">登录工作台</button><p class="login-support">账号由后台 IT 管理 · 需要协助请联系系统管理员</p></div></section>`}
+  function showLogin(){resetWorkspace();resetMessages();session.bookingFailures=null;session.batchErrorRows=null;session.batchBookingPreview=null;$("#app").classList.add("is-hidden");$("#login-screen").classList.remove("is-hidden");$("#login-screen").innerHTML=`<section class="login-card-wrap login-only"><div class="login-card"><div class="login-brand"><span class="brand-mark" aria-hidden="true">${uiIcon("container")}</span><strong>货柜预约调度台</strong></div><div class="login-eyebrow">LOGISTICS CONTROL PLATFORM · SIGNATURE EDITION</div><h2>登录工作台</h2><p>使用已分配的账号进入货柜预约系统。</p><div class="login-fields"><div class="field"><label for="login-account">账号</label><input id="login-account" class="input" placeholder="请输入账号" autocomplete="username" onkeydown="if(event.key==='Enter') App.login()"></div><div class="field"><label for="login-password">密码</label><div class="password-field"><input id="login-password" class="input" type="password" placeholder="请输入密码" autocomplete="current-password" onkeydown="if(event.key==='Enter') App.login()"><button class="password-toggle icon-btn" type="button" aria-label="显示密码" title="显示密码" onclick="App.togglePassword()">${uiIcon("eye")}</button></div></div></div><button class="btn primary login-btn" onclick="App.login()">登录工作台</button><p class="login-support">账号由后台 IT 管理 · 需要协助请联系系统管理员</p></div></section>`}
   function togglePassword(){const input=$("#login-password"),button=$(".password-toggle");if(!input||!button)return;const visible=input.type==="password";input.type=visible?"text":"password";button.innerHTML=uiIcon(visible?"eyeOff":"eye");button.setAttribute("aria-label",visible?"隐藏密码":"显示密码");button.title=visible?"隐藏密码":"显示密码"}
   async function login(){
     const account=val("#login-account"),password=$("#login-password")?.value||"",button=$(".login-btn");
@@ -431,8 +538,8 @@
   }
   function openSyncDiagnostics(){
     closeProfileMenu();
-    const body=`<div class="detail-grid"><div class="detail"><span>当前状态</span><strong>${esc(syncStatusText)}</strong></div><div class="detail"><span>最近读取</span><strong>${esc(lastCloudReadAt||"尚未成功")}</strong></div><div class="detail"><span>最近保存</span><strong>${esc(lastCloudWriteAt||"尚未提交")}</strong></div><div class="detail"><span>上次请求</span><strong>${syncTimings.requestMs} ms</strong></div><div class="detail"><span>提交数据</span><strong>${(syncTimings.payloadBytes/1024).toFixed(1)} KiB</strong></div><div class="detail"><span>序列化 / 本机草稿</span><strong>${syncTimings.serializeMs} / ${syncTimings.localSaveMs} ms</strong></div></div><p class="profile-permission-note">这些数值仅记录当前页面最近一次操作；可用于排查“已同步”出现较慢的问题。</p>`;
-    openReadOnlyDrawer("同步诊断",body);
+    const body=`<div class="detail-grid"><div class="detail"><span>当前状态</span><strong>${esc(syncStatusText)}</strong></div><div class="detail"><span>最近读取</span><strong>${esc(lastCloudReadAt||"尚未成功")}</strong></div><div class="detail"><span>最近保存</span><strong>${esc(lastCloudWriteAt||"尚未提交")}</strong></div><div class="detail"><span>上次成功保存耗时</span><strong>${health.savedMs==null?"—":health.savedMs+" ms"}</strong></div><div class="detail"><span>网络质量</span><strong>${quality()} · ${health.last==null?"—":health.last+" ms"}</strong></div><div class="detail"><span>待同步批次</span><strong>${Number(!!(health.pending||stateDirty||stateWritePromise||recordWritePending))}</strong></div><div class="detail"><span>提交数据</span><strong>${(syncTimings.payloadBytes/1024).toFixed(1)} KiB</strong></div><div class="detail"><span>序列化 / 本机草稿</span><strong>${syncTimings.serializeMs} / ${syncTimings.localSaveMs} ms</strong></div></div><p class="profile-permission-note">这些数值仅记录当前页面最近一次操作；可用于排查“已同步”出现较慢的问题。</p>`;
+    openReadOnlyDrawer("同步诊断",body+`<button class="btn primary" onclick="App.closeDrawer();App.checkCloud()">${health.pending||stateDirty?"核对并重试":"立即检查更新"}</button>`);
   }
   async function go(view){closeProfileMenu();if(view!=="containers")clearContainerSelection();session.view=view;$(".sidebar").classList.remove("open");document.body.classList.remove("mobile-nav-open");$("#mobile-menu").setAttribute("aria-expanded","false");if(view==="accounts"&&isIT()){try{await refreshAccounts()}catch(error){toast(error.message)}}renderShell();if(view==="audit-logs"){renderAuditLogs();await loadAuditLogs();return}render()}
   const pendingCount=()=>data.bookings.filter(b=>(b.status==="pending"||b.changeRequest)&&isContainerVisible(container(b.containerId))).length,activeBookings=()=>data.bookings.filter(b=>activeStatuses.includes(b.status)&&isContainerVisible(container(b.containerId)));
@@ -755,13 +862,14 @@
     const el=$("#drawer"),date=el?.dataset.calendarDate;
     if(session.view!=="warehouse-calendar"||!date||el.classList.contains("is-hidden")||!el.querySelector(".signature-calendar-drawer"))return;
     const bodyScroll=el.querySelector(".drawer-body")?.scrollTop||0,tableScroll=el.querySelector(".drawer-body .table-wrap")?.scrollLeft||0;
-    const target=slot(el.dataset.targetSlot);openCalendarDayDrawer(date,warehouseBookings(date,session.filters.warehouse).filter(b=>!target||b.slotId===target.id),{focus:false,target});
+    const target=el.dataset.targetSlot&&slot(el.dataset.targetSlot);openCalendarDayDrawer(date,warehouseBookings(date,session.filters.warehouse).filter(b=>!target||b.slotId===target.id),{focus:false,target});
     const body=el.querySelector(".drawer-body"),table=el.querySelector(".drawer-body .table-wrap");
     if(body)body.scrollTop=bodyScroll;
     if(table)table.scrollLeft=tableScroll;
     const selected=$(`.signature-calendar-day[aria-label^="${date}"]`);
     if(selected){selected.classList.add("is-selected");selected.setAttribute("aria-pressed","true")}
     const row=[...el.querySelectorAll("tr[data-booking-id]")].find(item=>item.dataset.bookingId===bookingId);
+    if(!bookingId)return;
     (row?.querySelector(".row-actions .btn.primary")||row?.querySelector(".row-actions .btn:last-child")||el.querySelector(".drawer-head .close"))?.focus({preventScroll:true});
   }
   function renderAfterWarehouseWorkflow(bookingId){
@@ -1826,9 +1934,12 @@
       e.preventDefault();if($("#modal").classList.contains("is-hidden")&&$("#drawer").classList.contains("is-hidden"))openLookup();
     }
   });
-  Object.assign(window.App,{copyValue,openBatchLookup,queryBatch,locateBooking,switchCalendar,showSlot,clearReviewFilters,changeReport,exportReports,openTimers,saveTimers,openMessages,messageTab,readAllMessages,useMessage,hideMessagePop,openSlotCopy,previewCopy,applyCopy,generateDates,downloadBookingErrors,openLookup,lookupBoxes,openTodos,pickRecommendation,openMove,submitMove,decideMove,clearTaskFilters,showOverdueTasks});
+  Object.assign(window.App,{checkCloud,copyValue,openBatchLookup,queryBatch,locateBooking,switchCalendar,showSlot,clearReviewFilters,changeReport,exportReports,openTimers,saveTimers,openMessages,messageTab,readAllMessages,useMessage,hideMessagePop,openSlotCopy,previewCopy,applyCopy,generateDates,downloadBookingErrors,openLookup,lookupBoxes,openTodos,pickRecommendation,openMove,submitMove,decideMove,clearTaskFilters,showOverdueTasks});
   $("#modal").addEventListener("keydown",trapDialogTab);$("#drawer").addEventListener("keydown",trapDialogTab);
-  $("#sync-retry").addEventListener("click",retryCloudSync);
+  $("#sync-retry").addEventListener("click",checkCloud);
+  $("#sync-status").addEventListener("click",openSyncDiagnostics);
+  window.addEventListener("offline",paintNetwork);
+  window.addEventListener("online",()=>{paintNetwork();if(session.user&&!document.hidden&&!health.pending)pollCloudState()});
   $("#profile-details").addEventListener("click",openProfileDetails);
   $("#profile-sync").addEventListener("click",openSyncDiagnostics);
   $("#profile-logout").addEventListener("click",()=>{closeProfileMenu();logout()});

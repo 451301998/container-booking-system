@@ -20,6 +20,7 @@ test("a new-version countdown pauses while a form has unsaved input", () => {
   } };
   let tick, reloads = 0;
   const context = {
+    health: {}, performance, AbortSignal, paintNetwork() {},
     editedFields, stateDirty: false, syncTimer: null, stateWritePromise: null, syncBlockedByConflict: false,
     activeCloudWrites: 0, recordWritePending: false,
     updatePromptVisible: false, updateCountdownTimer: null,
@@ -55,6 +56,7 @@ test("an update prompt can be dismissed and reappears after saving", async () =>
     return ({ "#app-update-later": later, "#app-update-refresh": refresh })[selector];
   }, remove() { removed = true; } };
   const context = {
+    health: {}, performance, AbortSignal, paintNetwork() {},
     editedFields: new Set([field]), stateDirty: false, syncTimer: null, stateWritePromise: null,
     syncBlockedByConflict: false, activeCloudWrites: 0, recordWritePending: false, updatePromptVisible: false, deferredUpdateVersion: "", updateCountdownTimer: null,
     document: { hidden: false, createElement: () => layer, body: { appendChild() {} } },
@@ -82,6 +84,7 @@ test("cloud write counter covers the full API request and clears on completion",
   let release;
   const pending = new Promise((resolve) => { release = resolve; });
   const context = {
+    health: {}, performance, AbortSignal, paintNetwork() {},
     activeCloudWrites: 0,
     API_ORIGIN: "",
     session: { token: "" },

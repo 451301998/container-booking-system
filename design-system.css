@@ -414,3 +414,13 @@ svg{flex:none}
 .v25-time{display:block;padding:10px}.v25-time time{display:block;margin-bottom:8px}
 #quick-actions kbd{display:none}.v25-copy{width:32px;height:36px}.v25-mode .btn{min-width:44px;min-height:44px}
 }
+
+#sync-status{cursor:pointer;font-family:inherit}
+#v25-net{font-size:12px;color:#087552}#v25-net[data-slow=true]{color:#9e4816}
+#v25-notice{position:fixed;bottom:24px;right:24px;z-index:70;box-shadow:0 5px 30px #111d2d29}
+[data-flash]{--tint:#d8e9ff;animation:v25Flash 4.4s ease-out}
+[data-flash=purple]{--tint:#e8dcff}[data-flash=green]{--tint:#cdf5db}
+[data-flash=yellow]{--tint:#fff0aa}[data-flash=teal]{--tint:#c5f4ed}
+[data-flash=orange]{--tint:#ffe2be}[data-flash=red]{--tint:#ffd9d7}
+@keyframes v25Flash{0%,58%{background-color:var(--tint)}}
+@media(prefers-reduced-motion:reduce){[data-flash]{animation:none;background-color:var(--tint)}}

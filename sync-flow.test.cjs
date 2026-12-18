@@ -16,6 +16,7 @@ test("an edit made during an in-flight save remains queued for the next cloud wr
   let completeRequest, scheduled = 0;
   const statuses = [];
   const context = {
+    health: {}, performance, AbortSignal, paintNetwork() {},
     session: { user: { id: "user" } }, canEditSharedState: () => true,
     stateDirty: true, syncBlockedByConflict: false, stateWritePromise: null,
     syncRetryCount: 0, syncTimer: null, lastCloudUpdate: "v1", lastCloudWriteAt: "", lastSyncedState: null,
@@ -41,6 +42,7 @@ test("an in-flight edit is not mistaken for the state already accepted by cloud"
   let completeRequest;
   const local = { containers: [{ id: "A", pieces: 10 }] };
   const context = {
+    health: {}, performance, AbortSignal, paintNetwork() {},
     session: { user: { id: "U1" } }, canEditSharedState: () => true,
     stateDirty: true, syncBlockedByConflict: false, stateWritePromise: null,
     syncRetryCount: 0, syncTimer: null, lastCloudUpdate: "v1", lastCloudWriteAt: "", lastSyncedState: null,
@@ -62,6 +64,7 @@ test("an unchanged business snapshot does not issue another full cloud write", a
   const state = { containers: [{ id: "A", pieces: 10 }] };
   let requests = 0, cleared = 0;
   const context = {
+    health: {}, performance, AbortSignal, paintNetwork() {},
     session: { user: { id: "U1" } }, canEditSharedState: () => true,
     stateDirty: true, syncBlockedByConflict: false, stateWritePromise: null,
     lastSyncedState: state, lastSyncedSerialized: JSON.stringify(state), lastCloudUpdate: "v1",
@@ -78,6 +81,7 @@ test("an unchanged business snapshot does not issue another full cloud write", a
 test("a failed background read does not leave the status at already synced", async () => {
   const statuses = [];
   const context = {
+    health: {}, performance, AbortSignal, paintNetwork() {},
     document: { hidden: false }, session: { user: { id: "user" } },
     recordWritePending: false, lastCloudUpdate: "v1",
     syncTimer: null, stateDirty: false, stateWritePromise: null, syncBlockedByConflict: false,

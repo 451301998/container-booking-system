@@ -57,7 +57,7 @@ test("calendar detail shows the next operation immediately for each saved status
   };
   const day = { classList: { add: () => {} }, setAttribute: () => {} };
   const context = {
-    booking,
+    booking, copyIcon: () => "", slotText: () => "", stageStats: () => [], durationPanel: () => "",
     session: { view: "warehouse-calendar", filters: { warehouse: "WH-1" } },
     $: (selector) => selector === "#drawer" ? drawer : day,
     warehouseBookings: () => [booking],
