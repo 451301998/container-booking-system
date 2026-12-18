@@ -1,6 +1,6 @@
 (() => {
   const LEGACY_STORAGE_KEY="container-booking-production-v1",CACHE_KEY_PREFIX="container-booking-cache-v2-",PENDING_KEY_PREFIX="container-booking-pending-v1-";
-  const APP_RELEASE="20261217-v24-fulfillment-r1",VERSION_CHECK_INTERVAL=120000;
+  const APP_RELEASE="v25-coordination-rc1",VERSION_CHECK_INTERVAL=120000;
   function cleanDocumentUrl({home=false}={}){const url=new URL(location.href);url.search="";if(home){url.hash="";if(url.pathname.endsWith("/index.html"))url.pathname=url.pathname.slice(0,-"index.html".length)}return url.toString()}
   function clearDocumentQuery(){if(!location.search)return;const url=new URL(location.href);url.search="";history.replaceState(history.state,"",`${url.pathname}${url.hash}`)}
   clearDocumentQuery();
@@ -486,7 +486,7 @@
   function statusSummary(){const selected=session.filters.statuses||[];if(selected.length===Object.keys(statusMap).length)return "全部预约状态";if(selected.length<=2)return selected.map(s=>statusMap[s]?.[0]).filter(Boolean).join("、")||"预约状态";return `已选 ${selected.length} 个状态`}
   function statusFilterControl(){const selected=session.filters.statuses||[],all=selected.length===Object.keys(statusMap).length;return `<details class="status-filter" ${session.statusMenuOpen?"open":""} ontoggle="App.statusMenuToggled(this.open)"><summary class="select">${esc(statusSummary())}<span class="select-chevron" aria-hidden="true"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="m6 9 6 6 6-6"/></svg></span></summary><div class="status-menu"><label class="status-all"><input type="checkbox" ${all?"checked":""} onchange="App.toggleStatus('all',this.checked)">全部预约状态</label>${Object.entries(statusMap).map(([key,m])=>`<label><input type="checkbox" ${selected.includes(key)?"checked":""} onchange="App.toggleStatus('${key}',this.checked)">${esc(m[0])}</label>`).join("")}</div></details>`}
   function renderContainers(onlyAvailable=false){
-    const actions=onlyAvailable?`<button class="btn primary" onclick="App.openBatchBooking()">批量预约</button>`:`<button class="btn" onclick="App.openImport()">导入货柜</button>${isIT()?'<button class="btn" onclick="App.openBatchBooking()">批量预约</button>':""}<button class="btn primary" onclick="App.openAddContainer()">＋ 新增货柜</button>`;
+    const actions=onlyAvailable?`<button class="btn primary" onclick="App.openBatchBooking()">批量预约</button>`:`<button class="btn" onclick="App.openImport()">导入货柜</button><button class="btn" onclick="App.openBatchLookup()">批量查询</button>${isIT()?'<button class="btn" onclick="App.openBatchBooking()">批量预约</button>':""}<button class="btn primary" onclick="App.openAddContainer()">＋ 新增货柜</button>`;
     setHeader(onlyAvailable?"发起预约":"货柜清单",onlyAvailable?"选择系统已有的未预约货柜，可跨月查看已配置的可预约量":"默认显示待预约、待客服确认和已爽约货柜，可多选状态组合筛选",actions);
     const f=session.filters,selected=f.statuses?.length?f.statuses:["draft","reschedule_pending","no_show"];
     let rows=data.containers.filter(c=>isContainerVisible(c)&&(f.warehouse==="all"||c.warehouse===f.warehouse)&&(f.customer==="all"||c.customer===f.customer)&&(!f.query||`${c.number} ${c.reference} ${c.customer}`.toLowerCase().includes(f.query.toLowerCase())));
@@ -503,7 +503,7 @@
     const pageIds=paged.rows.map(c=>c.id),selectedIds=session.selectedContainerIds,allSelected=pageIds.length>0&&pageIds.every(id=>selectedIds.has(id));
     const selectionBar=selectable?`<div class="batch-selection-bar"><span class="batch-selection-count">${selectedIds.size?`已选 <strong>${selectedIds.size}</strong> 柜`:'勾选货柜后可批量处理'}</span><div class="batch-selection-actions"><button class="btn small" type="button" ${selectedIds.size?"":"disabled"} onclick="App.openBatchAction('quantity')">批量修改数量</button><button class="btn small" type="button" ${selectedIds.size?"":"disabled"} onclick="App.openBatchAction('warehouse')">批量切换仓库</button><button class="btn small danger" type="button" ${selectedIds.size?"":"disabled"} onclick="App.openBatchAction('void')">批量作废货柜</button>${selectedIds.size?'<button class="btn ghost small" onclick="App.clearContainerSelection(true)">清空选择</button>':""}</div></div>`:"";
     if(!rows.length)return selectionBar+'<div class="empty"><strong>没有符合条件的货柜</strong>调整筛选条件或新增货柜。</div>'+paged.footer;
-    return `${selectionBar}<div class="table-wrap"><table class="data-table container-table"><thead><tr>${selectable?`<th class="select-col"><input type="checkbox" aria-label="全选当前页" ${allSelected?"checked":""} onchange="App.selectContainerPage(this.checked)"></th>`:""}<th>柜号</th><th>客户</th><th>仓库</th><th>尺寸</th><th>参考号</th><th>SKU / 件数</th><th>预约状态</th><th>操作</th></tr></thead><tbody>${paged.rows.map(c=>{const b=bookingForContainer(c.id);return `<tr>${selectable?`<td class="select-col"><input type="checkbox" aria-label="选择货柜 ${esc(c.number)}" ${selectedIds.has(c.id)?"checked":""} onchange="App.selectContainer('${c.id}',this.checked)"></td>`:""}<td><a href="#" onclick="App.openDetail('${c.id}');return false">${esc(c.number)}</a></td><td>${esc(c.customer)}<span class="sub">${esc(customer(c.customer)?.name)}</span></td><td>${esc(warehouse(c.warehouse)?.name)}</td><td>${c.size} 尺</td><td>${esc(c.reference)}</td><td>${c.sku} / ${c.pieces}</td><td>${b?badge(b.status,b.super):badge(listStatus(c.id))}</td><td><div class="row-actions">${!b?`<button class="btn small primary" onclick="App.openBooking('${c.id}')">${listStatus(c.id)==="no_show"?"重新预约":"预约"}</button>`:""}${b?.status==="reschedule_pending"?`<button class="btn small primary" onclick="App.acceptReschedule('${b.id}')">接受</button><button class="btn small" onclick="App.rejectReschedule('${b.id}')">拒绝</button>`:""}${b?.status==="confirmed"&&!b.super&&!b.arrivedAt&&hasRole("service")?(b.changeRequest?'<span class="badge wait">改期待审</span>':`<button class="btn small" onclick="App.openMove('${b.id}')">改期</button>`):""}${b?.status==="confirmed"?`<button class="btn small danger" onclick="App.cancelBooking('${b.id}')">取消预约</button>`:""}<button class="btn small" onclick="App.openDetail('${c.id}')">详情</button></div></td></tr>`}).join("")}</tbody></table></div>${paged.footer}`;
+    return `${selectionBar}<div class="table-wrap"><table class="data-table container-table"><thead><tr>${selectable?`<th class="select-col"><input type="checkbox" aria-label="全选当前页" ${allSelected?"checked":""} onchange="App.selectContainerPage(this.checked)"></th>`:""}<th>柜号</th><th>客户</th><th>仓库</th><th>尺寸</th><th>参考号</th><th>SKU / 件数</th><th>预约状态</th><th>操作</th></tr></thead><tbody>${paged.rows.map(c=>{const b=bookingForContainer(c.id);return `<tr data-box="${esc(c.id)}">${selectable?`<td class="select-col"><input type="checkbox" aria-label="选择货柜 ${esc(c.number)}" ${selectedIds.has(c.id)?"checked":""} onchange="App.selectContainer('${c.id}',this.checked)"></td>`:""}<td><a href="#" onclick="App.openDetail('${c.id}');return false">${esc(c.number)}</a>${copyIcon(c.number)}</td><td>${esc(c.customer)}${copyIcon(c.customer)}<span class="sub">${esc(customer(c.customer)?.name)}</span></td><td data-field="wh">${esc(warehouse(c.warehouse)?.name)}${copyIcon(warehouse(c.warehouse)?.name)}</td><td>${c.size} 尺</td><td>${esc(c.reference)}${copyIcon(c.reference)}</td><td data-field="qty">${c.sku} / ${c.pieces}</td><td data-field="state">${b?badge(b.status,b.super):badge(listStatus(c.id))}</td><td><div class="row-actions">${!b?`<button class="btn small primary" onclick="App.openBooking('${c.id}')">${listStatus(c.id)==="no_show"?"重新预约":"预约"}</button>`:""}${b?.status==="reschedule_pending"?`<button class="btn small primary" onclick="App.acceptReschedule('${b.id}')">接受</button><button class="btn small" onclick="App.rejectReschedule('${b.id}')">拒绝</button>`:""}${b?.status==="confirmed"&&!b.super&&!b.arrivedAt&&hasRole("service")?(b.changeRequest?'<span class="badge wait">改期待审</span>':`<button class="btn small" onclick="App.openMove('${b.id}')">改期</button>`):""}${b?.status==="confirmed"?`<button class="btn small danger" onclick="App.cancelBooking('${b.id}')">取消预约</button>`:""}<button class="btn small" onclick="App.openDetail('${c.id}')">详情</button></div></td></tr>`}).join("")}</tbody></table></div>${paged.footer}`;
   }
   function clearContainerSelection(redraw=false){session.selectedContainerIds.clear();session.batchMenuOpen=false;if(redraw)renderContainers(false)}
   function selectContainer(id,checked){if(checked)session.selectedContainerIds.add(id);else session.selectedContainerIds.delete(id);session.batchMenuOpen=false;renderContainers(false)}
@@ -646,12 +646,88 @@
     return `<span class="signature-day-capacity ${tone}"><span class="signature-capacity-numbers"><span>容量 <strong>${capacity.used}/${capacity.total}</strong></span><span>${excess?`超额 <strong>${excess}</strong>`:`剩余 <strong>${capacity.remaining}</strong>`}</span></span><span class="capacity-track" role="img" aria-label="已使用 ${capacity.used}，总容量 ${capacity.total}${excess?`，超额 ${excess}`:`，剩余 ${capacity.remaining}`}"><span class="capacity-fill ${tone}" style="width:${capacity.percent}%"></span></span></span>`;
   }
   function calendarMetric(label,count,tone){return count?`<span class="signature-day-metric ${tone}"><span>${label}</span><strong>${count}</strong></span>`:""}
+  const durationNames=["到仓偏差","等待卸柜","卸货用时","卸后等待","总在仓"];
+  function stageStats(b,s){
+    return Dispatch.duration(b,s).map((v,i)=>v===null?"—":(i===0&&v>0?"+":"")+v+" 分");
+  }
+  function durationPanel(b,s){
+    if(!b)return "";
+    const stats=stageStats(b,s);
+    return `<section class="v25-stats">${durationNames.map((n,i)=>`<div>${n}<strong>${stats[i]}</strong></div>`).join("")}</section>`;
+  }
+  function canLocate(b){
+    const s=slot(b?.slotId);
+    return !!s&&canAccessWarehouse(s.warehouse)&&readableBox(container(b.containerId))&&["confirmed","arrived","unloading","completed","departed","no_show"].includes(b.status);
+  }
+  async function locateBooking(id){
+    const b=data.bookings.find(x=>x.id===id);
+    if(!canLocate(b))return toast("当前预约无法定位，请检查预约状态");
+    const s=slot(b.slotId);closeModal();closeDrawer();
+    session.filters.warehouse=s.warehouse;
+    session.focusDate=s.date;session.filters.calendarMonth=s.date.slice(0,7);
+    await go("warehouse-calendar");openDay(s.date);
+    const row=$$("#drawer tr[data-booking-id]").find(e=>e.dataset.bookingId===id);
+    row?.classList.add("v25-pick");row?.scrollIntoView({block:"center"});
+  }
+  function switchCalendar(mode,date){
+    if(!["month","week","day"].includes(mode))return;
+    if(date&&!isValidIsoDate(date))return;
+    session.calendarMode=mode;
+    if(date){session.focusDate=date;session.filters.calendarMonth=date.slice(0,7)}
+    render();
+  }
+  function viewSwitch(mode){
+    return `<div class="v25-mode">${["month","week","day"].map((k,i)=>`<button class="btn small" type="button" aria-pressed="${mode===k}" onclick="App.switchCalendar('${k}')">${["月","周","日"][i]}</button>`).join("")}</div><button class="btn small" onclick="App.openLookup(true)">定位柜号</button>`;
+  }
+  function schedule(mode,wid,date){
+    const week=mode==="week",days=week?Dispatch.week(date):[date],delta=days.length;
+    const sites=new Set(accessibleWarehouses().filter(w=>w.active&&(wid==="all"||w.id===wid)).map(w=>w.id));
+    const bySlot=new Map(),times=new Set(),groups=new Map(),used=new Map();
+    for(const b of data.bookings){
+      if(occupiedStatuses.includes(b.status))used.set(b.slotId,(used.get(b.slotId)||0)+1);
+      if(!canLocate(b))continue;
+      if(!bySlot.has(b.slotId))bySlot.set(b.slotId,[]);
+      bySlot.get(b.slotId).push(b);
+    }
+    for(const s of data.slots){
+      if(!sites.has(s.warehouse)||!days.includes(s.date)||s.superOnly&&!bySlot.has(s.id))continue;
+      const key=s.date+"|"+s.time;
+      if(!groups.has(key))groups.set(key,[]);
+      groups.get(key).push(s);times.add(s.time);
+    }
+    const title=week?days[0]+" — "+days[6]:cnDateLong(date);
+    const move=(n,label)=>`<button class="btn small" onclick="App.switchCalendar('${mode}','${n?shiftDay(date,delta*n):plusDays(0)}')">${label}</button>`;
+    setHeader("仓库日历","德国时间 · "+title,`<div class="signature-calendar-toolbar">${viewSwitch(mode)}
+      <select class="select signature-calendar-warehouse" aria-label="筛选仓库" onchange="App.setFilter('warehouse',this.value)">${warehouseFilterOptions(wid)}</select>
+      <div class="v25-mode">${move(-1,week?"上周":"前日")}${move(0,week?"本周":"今天")}${move(1,week?"下周":"次日")}</div>
+      <input type="date" class="input" value="${date}" aria-label="日历日期" onchange="App.switchCalendar('${mode}',this.value)"></div>`);
+    function cell(s){
+      const count=used.get(s.id)||0,rows=bySlot.get(s.id)||[],left=s.capacity-count;
+      const label=!s.active?"已停用":s.superOnly?"超级预约":left<0?"超额 "+(-left):left===0?"已满":"剩余 "+left;
+      const cls=!s.active?"off":s.superOnly?"special":left<0?"over":left===0?"full":"free";
+      const head=`<span class="v25-slot ${cls}"><span>${esc(warehouse(s.warehouse)?.name)}${rows.some(b=>b.super)&&!s.superOnly?" · 含超级预约":""}</span><strong>${count}/${s.capacity}</strong><span>${label}</span></span>`;
+      return week?`<button class="v25-cell" value="${esc(s.id)}" onclick="App.showSlot(this.value)">${head}</button>`:
+        `<section class="v25-daygroup">${head}${rows.length?warehouseTaskTable(rows,"","timeline"):'<p class="sub">暂无预约货柜</p>'}</section>`;
+    }
+    const sorted=[...times].sort(),idx=buildCalendarIndex(wid);
+    const body=week?`<div class="table-wrap v25-week"><table class="data-table"><thead><tr><th>时间</th>${days.map((d,i)=>`<th><button type="button" class="btn small ${d===plusDays(0)?"primary":""}" onclick="App.switchCalendar('day','${d}')">周${"一二三四五六日"[i]} · ${d.slice(5)}</button>${calendarCapacityMarkup(calendarCapacity(d,wid,idx))}</th>`).join("")}</tr></thead>
+      <tbody>${sorted.map(t=>`<tr><th>${esc(t)}</th>${days.map(d=>`<td>${(groups.get(d+"|"+t)||[]).map(cell).join("")||'<span class="sub">未配置</span>'}</td>`).join("")}</tr>`).join("")}</tbody></table></div>`:
+      sorted.map(t=>`<div class="v25-time"><time>${esc(t)}</time><div>${groups.get(date+"|"+t).map(cell).join("")}</div></div>`).join("");
+    $("#view").innerHTML=`<section class="panel"><div class="panel-head"><h2>${title}</h2><span class="sub">已占用 / 接柜数量 · ${week?"点击时段查看明细":"按预约时间排列"}</span></div>${sorted.length?body:'<div class="empty">本时段暂无配置或预约</div>'}</section>`;
+  }
+  function showSlot(id){
+    const s=slot(id);if(!s||!canAccessWarehouse(s.warehouse))return;
+    session.focusDate=s.date;session.filters.calendarMonth=s.date.slice(0,7);
+    openCalendarDayDrawer(s.date,warehouseBookings(s.date,session.filters.warehouse).filter(b=>b.slotId===id),{target:s});
+  }
   function renderWarehouseCalendar(){
     const wid=session.filters.warehouse;
     if(wid!=="all"&&!canAccessWarehouse(wid))session.filters.warehouse="all";
     const selectedWid=session.filters.warehouse,calendarMonth=selectedCalendarMonth();
+    if(session.focusDate?.slice(0,7)!==calendarMonth)session.focusDate=plusDays(0).startsWith(calendarMonth)?plusDays(0):calendarMonth+"-01";
+    if(session.calendarMode&&session.calendarMode!=="month")return schedule(session.calendarMode,selectedWid,session.focusDate);
     setHeader("仓库日历","按月份查看历史及未来预约，点击日期查看货柜详情",
-      `<div class="signature-calendar-toolbar"><select class="select signature-calendar-warehouse" aria-label="筛选仓库" onchange="App.setFilter('warehouse',this.value)">${warehouseFilterOptions(selectedWid)}</select><div class="signature-calendar-month-controls" role="group" aria-label="切换日历月份"><button class="btn" type="button" onclick="App.changeCalendarMonth(-1)" aria-label="上一个月">上月</button><button class="btn" type="button" onclick="App.resetCalendarMonth()">本月</button><button class="btn" type="button" onclick="App.changeCalendarMonth(1)" aria-label="下一个月">下月</button></div><input class="input calendar-month-filter" type="month" aria-label="选择日历月份" value="${calendarMonth}" onchange="App.setCalendarMonth(this.value)"><button class="btn signature-calendar-export" type="button" onclick="App.exportMonth()">导出所选月份</button></div>`);
+      `<div class="signature-calendar-toolbar">${viewSwitch("month")}<select class="select signature-calendar-warehouse" aria-label="筛选仓库" onchange="App.setFilter('warehouse',this.value)">${warehouseFilterOptions(selectedWid)}</select><div class="signature-calendar-month-controls" role="group" aria-label="切换日历月份"><button class="btn" type="button" onclick="App.changeCalendarMonth(-1)" aria-label="上一个月">上月</button><button class="btn" type="button" onclick="App.resetCalendarMonth()">本月</button><button class="btn" type="button" onclick="App.changeCalendarMonth(1)" aria-label="下一个月">下月</button></div><input class="input calendar-month-filter" type="month" aria-label="选择日历月份" value="${calendarMonth}" onchange="App.setCalendarMonth(this.value)"><button class="btn signature-calendar-export" type="button" onclick="App.exportMonth()">导出所选月份</button></div>`);
     const todayDate=plusDays(0),[y,month]=calendarMonth.split("-").map(Number),m=month-1;
     const first=new Date(Date.UTC(y,m,1,12)),offset=(first.getUTCDay()+6)%7,start=new Date(Date.UTC(y,m,1-offset,12)),days=[],calendarIndex=buildCalendarIndex(selectedWid);
     let monthPlanned=0,monthArrived=0,monthCompleted=0;
@@ -667,10 +743,10 @@
     }
     $("#view").innerHTML=`<section class="panel signature-calendar-panel"><div class="panel-head signature-calendar-panel-head"><div><h2>${y}年${month}月</h2><p>${selectedWid==="all"?"全部授权仓库":esc(warehouse(selectedWid)?.name||selectedWid)}</p></div><div class="signature-month-summary"><span>计划预约 <strong>${monthPlanned}</strong></span><span>已到仓 <strong>${monthArrived}</strong></span><span>已完成 <strong>${monthCompleted}</strong></span></div></div><div class="signature-calendar-legend"><span>正常到仓</span><span>异常到仓</span><span>已完成</span><span>容量已满</span><span>容量超额</span><span>超级预约</span></div>${session.role==="warehouse"&&!accessibleWarehouses().length?'<div class="panel-body"><div class="notice warn"><strong>尚未分配仓库</strong>请联系后台 IT 为当前账号开通仓库查看和处理权限。</div></div>':`<div class="calendar-wrap signature-calendar-wrap"><div class="calendar-head signature-calendar-weekdays"><span>一</span><span>二</span><span>三</span><span>四</span><span>五</span><span>六</span><span>日</span></div><div class="calendar signature-calendar-grid">${days.join("")}</div></div>`}</section>`;
   }
-  function openCalendarDayDrawer(date,rows,{focus=true}={}){
-    const el=$("#drawer"),title=`${cnDateLong(date)} · 预约货柜`;
+  function openCalendarDayDrawer(date,rows,{focus=true,target=null}={}){
+    const el=$("#drawer"),title=`${cnDateLong(date)}${target?" "+target.time+" · "+warehouse(target.warehouse)?.name:""} · 预约货柜`;
     if(el.classList.contains("is-hidden"))drawerReturnFocus=document.activeElement;
-    el.dataset.calendarDate=date;
+    el.dataset.calendarDate=date;el.dataset.targetSlot=target?.id||"";
     const normal=rows.filter(b=>arrivalState(b)==="normal").length,abnormal=rows.filter(b=>arrivalState(b)==="abnormal").length,completed=rows.filter(b=>["completed","departed"].includes(b.status)).length;
     el.innerHTML=`<aside class="drawer signature-calendar-drawer" role="dialog" aria-modal="true" aria-label="${esc(title)}"><header class="drawer-head"><div><h2>${esc(title)}</h2><p>按预约时间顺序查看当日货柜及作业进度</p></div><button class="close icon-btn" type="button" aria-label="关闭日期详情" title="关闭" onclick="App.closeDrawer()">${uiIcon("close")}</button></header><div class="drawer-body"><div class="signature-calendar-detail-summary"><span>计划预约 <strong>${rows.length}</strong></span><span>正常到仓 <strong>${normal}</strong></span><span>异常到仓 <strong>${abnormal}</strong></span><span>已完成 <strong>${completed}</strong></span></div>${rows.length?warehouseTaskTable(rows):'<div class="empty"><strong>当天没有预约</strong>请切换日期查看。</div>'}</div><footer class="signature-calendar-drawer-foot"><button class="btn" type="button" onclick="App.exportDay('${date}')">导出当日明细</button><button class="btn" type="button" onclick="App.closeDrawer()">关闭</button></footer></aside>`;
     el.classList.remove("is-hidden");if(focus)focusDialog(el);
@@ -679,7 +755,7 @@
     const el=$("#drawer"),date=el?.dataset.calendarDate;
     if(session.view!=="warehouse-calendar"||!date||el.classList.contains("is-hidden")||!el.querySelector(".signature-calendar-drawer"))return;
     const bodyScroll=el.querySelector(".drawer-body")?.scrollTop||0,tableScroll=el.querySelector(".drawer-body .table-wrap")?.scrollLeft||0;
-    openCalendarDayDrawer(date,warehouseBookings(date,session.filters.warehouse),{focus:false});
+    const target=slot(el.dataset.targetSlot);openCalendarDayDrawer(date,warehouseBookings(date,session.filters.warehouse).filter(b=>!target||b.slotId===target.id),{focus:false,target});
     const body=el.querySelector(".drawer-body"),table=el.querySelector(".drawer-body .table-wrap");
     if(body)body.scrollTop=bodyScroll;
     if(table)table.scrollLeft=tableScroll;
@@ -703,11 +779,11 @@
   function showOverdueTasks(){session.filters.taskDateMode="all";session.filters.taskStatus="overdue";session.pages["warehouse-tasks"]=1;renderWarehouseTasks()}
   function clearTaskFilters(){Object.assign(session.filters,{taskDateMode:"focus",taskDate:plusDays(0),taskStatus:"all",taskQuery:""});session.pages["warehouse-tasks"]=1;renderWarehouseTasks()}
   function renderWarehouseTasks(){const f=session.filters,wid=f.warehouse;if(wid!=="all"&&!canAccessWarehouse(wid))f.warehouse="all";const selectedWid=f.warehouse,allRows=taskBaseRows(selectedWid),overdue=allRows.filter(b=>isOverdueArrival(b)).length,rows=allRows.filter(b=>taskMatchesFilters(b));setHeader("仓库作业清单",`${canOperateWarehouse()?"登记到仓、卸柜开始、完成卸货和司机离场":"仅供查看；现场处理按钮只对仓库角色开放"} · 当前筛选 ${rows.length} 条`,`<select class="select" aria-label="筛选仓库" onchange="App.setFilter('warehouse',this.value)">${warehouseFilterOptions(selectedWid)}</select><button class="btn" onclick="App.exportTasks()">导出筛选结果</button>`);$("#view").innerHTML=`<section class="panel"><div class="toolbar task-toolbar"><input class="input" aria-label="搜索柜号或参考号" placeholder="搜索柜号或参考号" value="${esc(f.taskQuery)}" onchange="App.setFilter('taskQuery',this.value)" onkeydown="if(event.key==='Enter') this.blur()"><select class="select" aria-label="筛选作业日期" onchange="App.setFilter('taskDateMode',this.value)"><option value="focus" ${f.taskDateMode==="focus"?"selected":""}>今天及历史未完成</option><option value="today" ${f.taskDateMode==="today"?"selected":""}>仅今天</option><option value="all" ${f.taskDateMode==="all"?"selected":""}>全部日期</option><option value="date" ${f.taskDateMode==="date"?"selected":""}>指定日期</option></select>${f.taskDateMode==="date"?`<input class="input" type="date" aria-label="指定作业日期" value="${esc(f.taskDate)}" onchange="App.setFilter('taskDate',this.value)">`:""}<select class="select" aria-label="筛选作业状态" onchange="App.setFilter('taskStatus',this.value)"><option value="all" ${f.taskStatus==="all"?"selected":""}>全部状态</option><option value="timeout" ${f.taskStatus==="timeout"?"selected":""}>作业超时</option><option value="overdue" ${f.taskStatus==="overdue"?"selected":""}>逾时未到仓</option>${["confirmed","arrived","unloading","completed","departed","no_show"].map(status=>`<option value="${status}" ${f.taskStatus===status?"selected":""}>${statusMap[status][0]}</option>`).join("")}</select><button class="btn small" onclick="App.clearTaskFilters()">恢复默认</button></div>${overdue?`<div class="task-overdue-notice"><span><strong>${overdue} 柜逾时未到仓</strong> · 预约时间超过 30 分钟仍未登记到仓，按德国时间判断；预约状态未改变。</span><button class="btn small" onclick="App.showOverdueTasks()">查看货柜</button></div>`:""}${warehouseTaskTable(rows,"warehouse-tasks")}</section>`}
-  function warehouseTaskTable(rows,pageKey=""){const ordered=[...rows].sort((a,b)=>{if(pageKey==="warehouse-tasks"){const today=plusDays(0),ad=slot(a.slotId)?.date||"",bd=slot(b.slotId)?.date||"",ag=ad===today?0:ad<today?1:2,bg=bd===today?0:bd<today?1:2;if(ag!==bg)return ag-bg;const ap=a.status==="departed"?1:0,bp=b.status==="departed"?1:0;if(ap!==bp)return ap-bp;if(ag===1&&ad!==bd)return bd.localeCompare(ad)}const left=slot(a.slotId),right=slot(b.slotId),byTime=`${left?.date||""} ${left?.time||""}`.localeCompare(`${right?.date||""} ${right?.time||""}`);return byTime||String(container(a.containerId)?.number||"").localeCompare(String(container(b.containerId)?.number||""))});const paged=pageKey?paginateRows(pageKey,ordered):{rows:ordered,footer:`<div class="pagination-bar"><span class="pagination-total">共 <strong>${ordered.length}</strong> 条</span></div>`};if(!ordered.length)return '<div class="empty"><strong>暂无仓库任务</strong>已通过的预约会显示在这里。</div>'+paged.footer;const canOperate=canOperateWarehouse();return `<div class="table-wrap"><table class="data-table"><thead><tr><th>预约时间</th><th>柜号</th><th>仓库 / 客户</th><th>到仓时间</th><th>卸柜开始</th><th>完成卸货</th><th>司机离场</th><th>到仓判定</th><th>当前状态</th><th>操作</th></tr></thead><tbody>${paged.rows.map(b=>{const c=container(b.containerId),s=slot(b.slotId);return `<tr data-booking-id="${esc(b.id)}"><td>${cnDate(s.date)} ${s.time}</td><td><a href="#" onclick="App.openDetail('${c.id}');return false">${esc(c.number)}</a><span class="sub">${c.size} 尺</span></td><td>${esc(warehouse(c.warehouse)?.name)}<span class="sub">${esc(c.customer)}</span></td><td>${esc(displayDateTime(b.arrivedAt))}</td><td>${esc(displayDateTime(b.unloadStartedAt))}</td><td>${esc(displayDateTime(b.completedAt))}</td><td>${esc(displayDateTime(b.driverDepartedAt))}</td><td>${arrivalBadge(b)}</td><td>${badge(b.status,b.super)}${delayTag(b)}</td><td><div class="row-actions">${canOperate&&b.status==="confirmed"?`<button class="btn small primary" onclick="App.openArrival('${b.id}')">登记到仓</button>`:""}${canOperate&&b.status==="arrived"?`<button class="btn small primary" onclick="App.openUnloadStart('${b.id}')">开始卸柜</button><button class="btn small danger" onclick="App.openCancelArrival('${b.id}')">取消到仓</button>`:""}${canOperate&&b.status==="unloading"?`<button class="btn small primary" onclick="App.openComplete('${b.id}')">完成卸货</button>`:""}${canOperate&&b.status==="completed"?`<button class="btn small primary" onclick="App.openDriverDeparture('${b.id}')">司机离场</button>`:""}<button class="btn small" onclick="App.openDetail('${c.id}')">详情</button></div></td></tr>`}).join("")}</tbody></table></div>${paged.footer}`}
-  function exportRows(rows,name){const header=["预约时间","柜号","客户代码","客户名称","仓库","到仓时间","卸柜开始时间","卸货完成时间","司机离场时间","到仓状态","到仓备注","卸柜开始备注","卸货完成备注","司机离场备注"],csv=[header,...rows.map(b=>{const c=container(b.containerId),s=slot(b.slotId),state=arrivalState(b);return [`${s?.date||""} ${s?.time||""}`,c?.number||"",c?.customer||"",customer(c?.customer)?.name||"",warehouse(c?.warehouse)?.name||"",b.arrivedAt?displayDateTime(b.arrivedAt):"",b.unloadStartedAt?displayDateTime(b.unloadStartedAt):"",b.completedAt?displayDateTime(b.completedAt):"",b.driverDepartedAt?displayDateTime(b.driverDepartedAt):"",state==="normal"?"正常到仓":state==="abnormal"?"异常到仓":"未到仓",b.arrivalNote||"",b.unloadStartNote||"",b.completionNote||"",b.departureNote||""]})].map(row=>row.map(v=>`"${String(v).replaceAll('"','""')}"`).join(",")).join("\r\n");const blob=new Blob(["\ufeff"+csv],{type:"text/csv;charset=utf-8"}),a=document.createElement("a");a.href=URL.createObjectURL(blob);a.download=name;a.click();URL.revokeObjectURL(a.href);toast("明细已导出，可直接用 Excel 打开")}
+  function warehouseTaskTable(rows,pageKey="",variant=""){const ordered=[...rows].sort((a,b)=>{if(pageKey==="warehouse-tasks"){const today=plusDays(0),ad=slot(a.slotId)?.date||"",bd=slot(b.slotId)?.date||"",ag=ad===today?0:ad<today?1:2,bg=bd===today?0:bd<today?1:2;if(ag!==bg)return ag-bg;const ap=a.status==="departed"?1:0,bp=b.status==="departed"?1:0;if(ap!==bp)return ap-bp;if(ag===1&&ad!==bd)return bd.localeCompare(ad)}const left=slot(a.slotId),right=slot(b.slotId),byTime=`${left?.date||""} ${left?.time||""}`.localeCompare(`${right?.date||""} ${right?.time||""}`);return byTime||String(container(a.containerId)?.number||"").localeCompare(String(container(b.containerId)?.number||""))});const paged=pageKey?paginateRows(pageKey,ordered):{rows:ordered,footer:`<div class="pagination-bar"><span class="pagination-total">共 <strong>${ordered.length}</strong> 条</span></div>`};if(!ordered.length)return '<div class="empty"><strong>暂无仓库任务</strong>已通过的预约会显示在这里。</div>'+paged.footer;const canOperate=canOperateWarehouse();return `<div class="table-wrap"><table class="data-table"><thead><tr><th>预约时间</th><th>柜号</th><th>仓库 / 客户</th><th>到仓时间</th><th>卸柜开始</th><th>完成卸货</th><th>司机离场</th><th>作业时长</th><th>到仓判定</th><th>当前状态</th><th>操作</th></tr></thead><tbody>${paged.rows.map(b=>{const c=container(b.containerId),s=slot(b.slotId);return `<tr data-booking-id="${esc(b.id)}" data-box="${esc(c.id)}"><td>${cnDate(s.date)} ${s.time}${copyIcon(slotText(s))}</td><td><a href="#" onclick="App.openDetail('${c.id}','${b.id}');return false">${esc(c.number)}</a>${copyIcon(c.number)}<span class="sub">${c.size} 尺${variant?" · SKU "+esc(c.sku)+" / "+esc(c.pieces)+" 件":""}</span></td><td>${esc(warehouse(c.warehouse)?.name)}<span class="sub">${esc(c.customer)}</span></td><td data-field="arrivedAt">${esc(displayDateTime(b.arrivedAt))}</td><td data-field="unloadStartedAt">${esc(displayDateTime(b.unloadStartedAt))}</td><td data-field="completedAt">${esc(displayDateTime(b.completedAt))}</td><td data-field="driverDepartedAt">${esc(displayDateTime(b.driverDepartedAt))}</td><td><details><summary>${stageStats(b,s)[4]==="—"?"查看时长":stageStats(b,s)[4]}</summary>${durationPanel(b,s)}</details></td><td>${arrivalBadge(b)}</td><td data-field="state">${badge(b.status,b.super)}${delayTag(b)}</td><td><div class="row-actions">${canOperate&&b.status==="confirmed"?`<button class="btn small primary" onclick="App.openArrival('${b.id}')">登记到仓</button>`:""}${canOperate&&b.status==="arrived"?`<button class="btn small primary" onclick="App.openUnloadStart('${b.id}')">开始卸柜</button><button class="btn small danger" onclick="App.openCancelArrival('${b.id}')">取消到仓</button>`:""}${canOperate&&b.status==="unloading"?`<button class="btn small primary" onclick="App.openComplete('${b.id}')">完成卸货</button>`:""}${canOperate&&b.status==="completed"?`<button class="btn small primary" onclick="App.openDriverDeparture('${b.id}')">司机离场</button>`:""}<button class="btn small" onclick="App.openDetail('${c.id}','${b.id}')">详情</button></div></td></tr>`}).join("")}</tbody></table></div>${paged.footer}`}
+  function exportRows(rows,name){const header=["预约时间","柜号","客户代码","客户名称","仓库","到仓时间","卸柜开始时间","卸货完成时间","司机离场时间","到仓状态","到仓备注","卸柜开始备注","卸货完成备注","司机离场备注",...durationNames.map(n=>n+"(分钟)")],csv=[header,...rows.map(b=>{const c=container(b.containerId),s=slot(b.slotId),state=arrivalState(b);return [`${s?.date||""} ${s?.time||""}`,c?.number||"",c?.customer||"",customer(c?.customer)?.name||"",warehouse(c?.warehouse)?.name||"",b.arrivedAt?displayDateTime(b.arrivedAt):"",b.unloadStartedAt?displayDateTime(b.unloadStartedAt):"",b.completedAt?displayDateTime(b.completedAt):"",b.driverDepartedAt?displayDateTime(b.driverDepartedAt):"",state==="normal"?"正常到仓":state==="abnormal"?"异常到仓":"未到仓",b.arrivalNote||"",b.unloadStartNote||"",b.completionNote||"",b.departureNote||"",...Dispatch.duration(b,s).map(x=>x??"—")]})].map(row=>row.map(v=>`"${String(v).replaceAll('"','""')}"`).join(",")).join("\r\n");const blob=new Blob(["\ufeff"+csv],{type:"text/csv;charset=utf-8"}),a=document.createElement("a");a.href=URL.createObjectURL(blob);a.download=name;a.click();URL.revokeObjectURL(a.href);toast("明细已导出，可直接用 Excel 打开")}
   function exportMonth(){const prefix=selectedCalendarMonth(),wid=session.filters.warehouse,rows=data.bookings.filter(b=>{const s=slot(b.slotId),c=container(b.containerId);return ["confirmed","arrived","unloading","completed","departed","no_show"].includes(b.status)&&isContainerVisible(c)&&canAccessWarehouse(c?.warehouse)&&s?.date.startsWith(prefix)&&(wid==="all"||c?.warehouse===wid)});exportRows(rows,`仓库预约明细-${prefix}.csv`)}
   function exportTasks(){exportRows(filteredTaskRows(),"仓库作业明细-筛选结果.csv")}
-  function openDay(date){const rows=warehouseBookings(date,session.filters.warehouse);$$(".signature-calendar-day.is-selected").forEach(day=>{day.classList.remove("is-selected");day.setAttribute("aria-pressed","false")});const selected=$(`.signature-calendar-day[aria-label^="${date}"]`);if(selected){selected.classList.add("is-selected");selected.setAttribute("aria-pressed","true")}openCalendarDayDrawer(date,rows)}
+  function openDay(date){session.focusDate=date;const rows=warehouseBookings(date,session.filters.warehouse);$$(".signature-calendar-day.is-selected").forEach(day=>{day.classList.remove("is-selected");day.setAttribute("aria-pressed","false")});const selected=$(`.signature-calendar-day[aria-label^="${date}"]`);if(selected){selected.classList.add("is-selected");selected.setAttribute("aria-pressed","true")}openCalendarDayDrawer(date,rows)}
   function exportDay(date){exportRows(warehouseBookings(date,session.filters.warehouse),`预约明细-${date}.csv`)}
 
   function renderITDashboard(){renderOperationsCenter("it")}
@@ -951,7 +1027,7 @@
   function markCompleted(id){return submitWorkflowAction(id,"completed")}
   function openDriverDeparture(id){openWorkflowAction(id,"departed")}
   function markDriverDeparted(id){return submitWorkflowAction(id,"departed")}
-  function openDetail(containerId){drawerReturnFocus=document.activeElement;const c=container(containerId),b=[...data.bookings].reverse().find(x=>x.containerId===containerId),s=b?slot(b.slotId):null,el=$("#drawer");if(!c||!canAccessWarehouse(c.warehouse))return toast("当前账号没有该仓库的查看权限");el.innerHTML=`<aside class="drawer" role="dialog" aria-modal="true"><header class="drawer-head"><div><h2>${esc(c.number)}</h2><span>${c.size} 尺 · ${esc(customer(c.customer)?.name)}</span></div><button class="close icon-btn" type="button" aria-label="关闭详情" title="关闭" onclick="App.closeDrawer()">${uiIcon("close")}</button></header><div class="drawer-body"><div class="detail-grid"><div class="detail"><span>仓库</span><strong>${esc(warehouse(c.warehouse)?.name)}</strong></div><div class="detail"><span>客户代码</span><strong>${esc(c.customer)}</strong></div><div class="detail"><span>参考号</span><strong>${esc(c.reference)}</strong></div><div class="detail"><span>SKU / 件数</span><strong>${c.sku} / ${c.pieces}</strong></div><div class="detail"><span>预约状态</span><strong>${b?badge(b.status,b.super):"待预约"}</strong></div><div class="detail"><span>最终预约时间</span><strong>${s?`${cnDateLong(s.date)} ${s.time}`:"—"}</strong></div><div class="detail"><span>到仓时间</span><strong>${esc(displayDateTime(b?.arrivedAt))}<span class="sub">${esc(b?.arrivedBy||"")}${b?.arrivalNote?` · ${esc(b.arrivalNote)}`:""}</span></strong></div><div class="detail"><span>到仓状态</span><strong>${b?arrivalBadge(b):"—"}</strong></div><div class="detail"><span>卸柜开始</span><strong>${esc(displayDateTime(b?.unloadStartedAt))}<span class="sub">${esc(b?.unloadStartedBy||"")}${b?.unloadStartNote?` · ${esc(b.unloadStartNote)}`:""}</span></strong></div><div class="detail"><span>完成卸货</span><strong>${esc(displayDateTime(b?.completedAt))}<span class="sub">${esc(b?.completedBy||"")}${b?.completionNote?` · ${esc(b.completionNote)}`:""}</span></strong></div><div class="detail"><span>司机离场</span><strong>${esc(displayDateTime(b?.driverDepartedAt))}<span class="sub">${esc(b?.driverDepartedBy||"")}${b?.departureNote?` · ${esc(b.departureNote)}`:""}</span></strong></div></div>${b?.changeRequest?`<div class="notice warn">改期待审 · ${esc(slotText(slot(b.changeRequest.slotId)))}，原预约仍有效</div>`:""}${b?.reviewNote?`<div class="notice warn" style="margin-top:16px"><strong>处理意见</strong>${esc(b.reviewNote)}</div>`:""}${changesPanel(c)}<section class="history"><h3 class="section-title">处理记录</h3>${b?.history?.length?b.history.map(h=>`<div class="history-item"><b>${esc(h.title)}</b><p>${esc(h.time)} · ${esc(h.note)}</p></div>`).join(""):'<div class="empty">暂无处理记录</div>'}</section></div></aside>`;el.classList.remove("is-hidden");focusDialog(el)}
+  function openDetail(containerId,bookingId){drawerReturnFocus=document.activeElement;const c=container(containerId),b=[...data.bookings].reverse().find(x=>x.containerId===containerId&&(!bookingId||x.id===bookingId)),s=b?slot(b.slotId):null,el=$("#drawer");if(!c||!canAccessWarehouse(c.warehouse))return toast("当前账号没有该仓库的查看权限");el.innerHTML=`<aside class="drawer" role="dialog" aria-modal="true"><header class="drawer-head"><div><h2>${esc(c.number)}${copyIcon(c.number)}</h2><span>${c.size} 尺 · ${esc(customer(c.customer)?.name)}</span></div><button class="close icon-btn" type="button" aria-label="关闭详情" title="关闭" onclick="App.closeDrawer()">${uiIcon("close")}</button></header><div class="drawer-body"><div class="detail-grid"><div class="detail"><span>仓库</span><strong>${esc(warehouse(c.warehouse)?.name)}${copyIcon(warehouse(c.warehouse)?.name)}</strong></div><div class="detail"><span>客户代码</span><strong>${esc(c.customer)}${copyIcon(c.customer)}</strong></div><div class="detail"><span>参考号</span><strong>${esc(c.reference)}${copyIcon(c.reference)}</strong></div><div class="detail"><span>SKU / 件数</span><strong>${c.sku} / ${c.pieces}</strong></div><div class="detail"><span>预约状态</span><strong>${b?badge(b.status,b.super):"待预约"}</strong></div><div class="detail"><span>预约编号</span><strong>${esc(b?.id||"—")}${copyIcon(b?.id)}</strong></div><div class="detail"><span>预约时间</span><strong>${copyIcon(s&&slotText(s))}${s?`${cnDateLong(s.date)} ${s.time}`:"—"}</strong></div><div class="detail"><span>到仓时间</span><strong>${esc(displayDateTime(b?.arrivedAt))}<span class="sub">${esc(b?.arrivedBy||"")}${b?.arrivalNote?` · ${esc(b.arrivalNote)}`:""}</span></strong></div><div class="detail"><span>到仓状态</span><strong>${b?arrivalBadge(b):"—"}</strong></div><div class="detail"><span>卸柜开始</span><strong>${esc(displayDateTime(b?.unloadStartedAt))}<span class="sub">${esc(b?.unloadStartedBy||"")}${b?.unloadStartNote?` · ${esc(b.unloadStartNote)}`:""}</span></strong></div><div class="detail"><span>完成卸货</span><strong>${esc(displayDateTime(b?.completedAt))}<span class="sub">${esc(b?.completedBy||"")}${b?.completionNote?` · ${esc(b.completionNote)}`:""}</span></strong></div><div class="detail"><span>司机离场</span><strong>${esc(displayDateTime(b?.driverDepartedAt))}<span class="sub">${esc(b?.driverDepartedBy||"")}${b?.departureNote?` · ${esc(b.departureNote)}`:""}</span></strong></div></div>${b?.changeRequest?`<div class="notice warn">改期待审 · ${esc(slotText(slot(b.changeRequest.slotId)))}，原预约仍有效</div>`:""}${b?.reviewNote?`<div class="notice warn" style="margin-top:16px"><strong>处理意见</strong>${esc(b.reviewNote)}</div>`:""}${durationPanel(b,s)}${changesPanel(c)}<section class="history"><h3 class="section-title">处理记录</h3>${b?.history?.length?b.history.map(h=>`<div class="history-item"><b>${esc(h.title)}</b><p>${esc(h.time)} · ${esc(h.note)}</p></div>`).join(""):'<div class="empty">暂无处理记录</div>'}</section></div></aside>`;el.classList.remove("is-hidden");focusDialog(el)}
   function downloadTemplate(){downloadXlsxTemplate("货柜批量导入模板.xlsx","批量导入货柜",[["仓库代码","柜号","货柜尺寸","参考号","SKU数量","件数","客户代码"],["WH01","MSCU-123456",40,"REF-001",20,500,"ALP-001"]],[14,20,12,18,12,12,16]);toast("XLSX 货柜模板已下载")}
   function openImport(){const body=`<div class="notice"><strong>Excel 导入</strong>请使用 XLSX 模板。必填：仓库代码、柜号、货柜尺寸、参考号、SKU数量、件数、客户代码。任意一行错误时整批不会录入。</div><div class="form-grid" style="margin-top:18px"><div class="field wide"><label>上传填写后的 XLSX *</label><input id="import-file" class="input" type="file" accept=".xlsx,application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"></div></div>`;openModal("批量导入货柜",body,`<button class="btn" onclick="App.downloadTemplate()">下载 XLSX 模板</button><button class="btn primary" onclick="App.importContainersXlsx()">开始导入</button>`)}
   async function importContainersXlsx(){if(recordWritePending||stateDirty||stateWritePromise||syncBlockedByConflict)return toast("请先完成当前同步");const file=$("#import-file")?.files[0];if(!file)return fieldError("#import-file","请先选择 XLSX 文件");let sheetRows;try{sheetRows=await readXlsxRows(file,["仓库代码","柜号","货柜尺寸","参考号","SKU数量","件数","客户代码"])}catch(error){const body=`<div class="notice warn"><strong>本次导入已取消</strong>${esc(error.message||"Excel 文件读取失败")}</div>`;openModal("导入失败：请修正文件",body,`<button class="btn primary" onclick="App.closeModal()">知道了</button>`);return}if(!sheetRows.length){toast("文件中没有可导入数据");return}const rows=[],errors=[],existingNumbers=new Set(data.containers.filter(c=>!c.cancelled).map(c=>normalizeContainerNumber(c.number))),fileNumbers=new Map();sheetRows.forEach(({rowNumber,columns})=>{const [rawWh,rawNumber,rawSize,rawReference,rawSku,rawPieces,rawCust]=columns,wh=sheetText(rawWh),number=normalizeContainerNumber(sheetText(rawNumber)),size=sheetText(rawSize),reference=sheetText(rawReference),sku=Number(sheetText(rawSku)),pieces=Number(sheetText(rawPieces)),cust=sheetText(rawCust),rowErrors=[];if(!number)rowErrors.push("柜号不能为空");else if(existingNumbers.has(number))rowErrors.push(`柜号 ${number} 已存在于系统`);else if(fileNumbers.has(number))rowErrors.push(`柜号 ${number} 与第 ${fileNumbers.get(number)} 行重复`);else fileNumbers.set(number,rowNumber);const whRecord=warehouse(wh);if(!whRecord)rowErrors.push(`仓库代码 ${wh||"（空）"} 不存在`);else if(!whRecord.active)rowErrors.push(`仓库代码 ${wh} 已停用`);const customerRecord=customer(cust);if(!customerRecord)rowErrors.push(`客户代码 ${cust||"（空）"} 不存在`);else if(!customerRecord.active)rowErrors.push(`客户代码 ${cust} 已停用`);if(!["20","40","45"].includes(size))rowErrors.push("货柜尺寸只能是 20、40 或 45");if(!reference)rowErrors.push("参考号不能为空");if(!Number.isInteger(sku)||sku<1)rowErrors.push("SKU 数量必须是大于 0 的整数");if(!Number.isInteger(pieces)||pieces<1)rowErrors.push("件数必须是大于 0 的整数");if(rowErrors.length)errors.push(`第 ${rowNumber} 行：${rowErrors.join("；")}`);else rows.push({id:uid("C"),createdAt:nowText(),number,size,reference,sku,pieces,customer:cust,warehouse:wh})});if(errors.length){log("批量导入失败",`${errors.length} 行数据有误，未写入任何货柜`);save();const body=`<div class="notice warn"><strong>本次导入已取消</strong>发现 ${errors.length} 行错误。为避免部分数据写入，文件内所有货柜均未录入。</div><div class="import-errors" style="margin-top:16px;max-height:360px;overflow:auto">${errors.map(message=>`<p style="margin:0 0 10px">${esc(message)}</p>`).join("")}</div>`;openModal("导入失败：请修正文件",body,`<button class="btn primary" onclick="App.closeModal()">知道了</button>`);return}if(recordWritePending||stateDirty||stateWritePromise||syncBlockedByConflict)return toast("请先完成当前同步");data.containers.push(...rows);log("批量导入",`成功 ${rows.length}，失败 0`);return confirmSharedSave(`导入完成：成功录入 ${rows.length} 个货柜`)}
@@ -1195,33 +1271,95 @@
   }
 
   function readableBox(c){return isContainerVisible(c)&&canAccessWarehouse(c.warehouse)}
-  function openLookup(){
-    openModal("查找货柜",`<input class="input" type="search" id="lookup-q" autocomplete="off" placeholder="柜号、参考号或预约编号" aria-label="查找货柜" oninput="App.lookupBoxes(this.value)"><div id="lookup-rows" aria-live="polite"></div>`,"",true);
+  // V2.5 · search and copy only the signed-in user's visible records.
+  const copyIcon=value=>value==null||value===""?"":`<button type="button" title="复制完整内容" aria-label="复制完整内容" class="v25-copy" data-copy="${esc(value)}" onclick="event.stopPropagation();App.copyValue(this.dataset.copy)"><svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7"><rect x="8" y="8" width="13" height="13" rx="2"/><path d="M16 5V3H3v13h2"/></svg></button>`;
+  async function copyValue(text){
+    try{await navigator.clipboard.writeText(text)}
+    catch{
+      const field=document.createElement("textarea");field.value=text;document.body.append(field);field.select();
+      let ok=false;try{ok=document.execCommand("copy")}catch{}finally{field.remove()}
+      if(!ok){window.prompt("请手动复制",text);return}
+    }
+    toast("已复制");
+  }
+  function sheet(name,header,rows){
+    if(!rows.length)return toast("当前无可导出的记录");
+    const x=requireXlsx(),book=x.utils.book_new(),ws=x.utils.aoa_to_sheet([header,...rows]);
+    ws["!cols"]=header.map((_,i)=>({wch:Math.min(55,Math.max(15,...rows.map(row=>String(row[i]??"").length*2+2)))}));
+    ws["!autofilter"]={ref:ws["!ref"]};x.utils.book_append_sheet(book,ws,name);
+    x.writeFile(book,name+"_"+plusDays(0)+".xlsx");
+  }
+  function openLookup(calendar=false){
+    session.lookupCalendar=calendar;
+    openModal(calendar?"定位预约":"查找货柜",`<input class="input" type="search" id="lookup-q" autocomplete="off" placeholder="${calendar?"输入柜号，选择预约日期":"柜号、参考号、客户代码、客户名称或预约编号"}" aria-label="查找货柜" oninput="App.lookupBoxes(this.value)"><div id="lookup-rows" aria-live="polite"></div>`,"",true);
     lookupBoxes("");$("#lookup-q").focus();
+    $("#lookup-q").onkeydown=e=>{
+      if(e.isComposing)return;
+      const rows=$$("#lookup-rows .v23-item"),i=rows.findIndex(row=>row.classList.contains("v25-pick"));
+      if(!rows.length||!["ArrowDown","ArrowUp","Enter"].includes(e.key))return;
+      e.preventDefault();
+      if(e.key==="Enter")return rows[Math.max(i,0)].querySelector("button")?.click();
+      rows[i]?.classList.remove("v25-pick");
+      const item=rows[(i+(e.key==="ArrowDown"?1:-1)+rows.length)%rows.length];
+      item.classList.add("v25-pick");item.scrollIntoView({block:"nearest"});
+    };
+  }
+  function hitActions(c,b){
+    return `<button class="btn small" value="${esc(c.id)}" data-bid="${esc(b?.id)}" onclick="App.closeModal();App.openDetail(this.value,this.dataset.bid)">详情</button>
+      <button class="btn small" value="${esc(c.number)}" onclick="App.closeModal();App.openAuditTimeline(this.value)">历史流水</button>`;
   }
   function lookupBoxes(q,page=0){
-    q=q.trim().toUpperCase();
-    const results=$("#lookup-rows");
-    if(!q){results.innerHTML='<p class="v23-note">输入关键词，在已授权仓库内查询货柜、预约和历史流水。</p>';return}
-    const byId=new Map(),ids=new Set();
+    const exact=Dispatch.normalize(q),cal=session.lookupCalendar,el=$("#lookup-rows");
+    if(!exact){el.innerHTML='<p class="v23-note">仅搜索已授权仓库 · ↑ ↓ 选择，Enter 打开，Esc 关闭</p>';return}
+    const rows=[],byBox=new Map();
     for(const b of data.bookings){
-      if(!byId.has(b.containerId)||activeStatuses.includes(b.status)||!activeStatuses.includes(byId.get(b.containerId).status))byId.set(b.containerId,b);
-      if(String(b.id).toUpperCase().includes(q))ids.add(b.containerId);
+      if(!byBox.has(b.containerId))byBox.set(b.containerId,[]);
+      byBox.get(b.containerId).push(b);
     }
-    const rows=data.containers.filter(c=>readableBox(c)&&(ids.has(c.id)||[c.number,c.reference].some(x=>String(x||"").toUpperCase().includes(q))));
+    for(const c of data.containers.filter(readableBox)){
+      const fields=(cal?[c.number]:[c.number,c.reference,c.customer,customer(c.customer)?.name]).map(Dispatch.normalize);
+      const bookings=byBox.get(c.id)||[],matched=fields.some(v=>v.includes(exact));
+      if(!matched&&cal)continue;
+      const hits=bookings.filter(b=>Dispatch.normalize(b.id).includes(exact));
+      if(!matched&&!hits.length)continue;
+      const targets=cal?bookings.filter(canLocate):hits.length?hits:[bookingForContainer(c.id)||bookings.at(-1)];
+      for(const b of targets)rows.push({c,b,exact:fields.includes(exact)||Dispatch.normalize(b?.id)===exact});
+    }
+    rows.sort((a,b)=>Number(b.exact)-Number(a.exact)||slotText(slot(a.b?.slotId)).localeCompare(slotText(slot(b.b?.slotId))));
     const first=page*20;
-    results.innerHTML=`<div class="v23-strip"><strong>共 ${rows.length} 柜</strong>
+    el.innerHTML=`<div class="v23-strip"><strong>共 ${rows.length} 条${cal?"可定位预约":""}</strong>
       ${page?`<button class="btn small" onclick="App.lookupBoxes(document.getElementById('lookup-q').value,${page-1})">上一页</button>`:""}
       ${rows.length>first+20?`<button class="btn small" onclick="App.lookupBoxes(document.getElementById('lookup-q').value,${page+1})">下一页</button>`:""}</div>`+
-      rows.slice(first,first+20).map(c=>{
-        const b=byId.get(c.id);
-        return `<div class="v23-item"><div><strong>${esc(c.number)}</strong> · ${esc(warehouse(c.warehouse).name)}
-          <span class="sub">${esc(c.customer)} · ${esc(c.reference||"无参考号")}</span>
+      rows.slice(first,first+20).map(({c,b},i)=>{
+        const jump=canLocate(b)?`<button class="btn small" value="${esc(b.id)}" onclick="App.locateBooking(this.value)">定位日历</button>`:"";
+        return `<div class="v23-item ${i?"":"v25-pick"}"><div><strong>${esc(c.number)}</strong> · ${esc(warehouse(c.warehouse).name)}
+          <span class="sub">${esc(c.customer)} · ${esc(customer(c.customer)?.name)} · ${esc(c.reference||"无参考号")}</span>
           ${b?`<span class="sub">${esc(b.id)} · ${esc(slotText(slot(b.slotId)))}</span>`:""}</div>
-          ${badge(listStatus(c.id),b?.super)}
-          <button class="btn small" value="${esc(c.id)}" onclick="App.closeModal();App.openDetail(this.value)">详情</button>
-          <button class="btn small" value="${esc(c.number)}" onclick="App.closeModal();App.openAuditTimeline(this.value)">历史流水</button></div>`;
+          ${badge(b?.status||listStatus(c.id),b?.super)}
+          ${cal?jump+hitActions(c,b):hitActions(c,b)+jump}</div>`;
       }).join("");
+  }
+  function openBatchLookup(text=""){
+    openModal("批量查询",`<textarea id="v25-input" class="input" aria-label="批量柜号" placeholder="粘贴 Excel 柜号，支持换行、空格和逗号，最多 500 个不同柜号">${esc(text)}</textarea><div id="v25-results"></div>`,'<button class="btn" onclick="App.closeModal()">关闭</button><button class="btn primary" onclick="App.queryBatch()">查询</button>',true);
+    $("#v25-input").oninput=()=>$("#v25-results").replaceChildren();
+    $("#v25-input").focus();
+  }
+  function queryBatch(action=""){
+    const input=Dispatch.parseBatch($("#v25-input").value),el=$("#v25-results");
+    if(!input.total||input.values.length>500){el.textContent="请输入 1–500 个不同柜号";return}
+    const index=new Map(data.containers.filter(readableBox).map(c=>[Dispatch.normalize(c.number),c]));
+    const all=input.values.map(n=>{const c=index.get(n);return {n,c,status:c?listStatus(c.id):"missing"}});
+    const filters=["status","warehouse","customer"].map(k=>action?$("#v25-"+k)?.value||"":"");
+    const rows=all.filter(({c,status})=>[status,c?.warehouse,c?.customer].every((v,i)=>!filters[i]||filters[i]==="all"||filters[i]===v));
+    const label=k=>statusMap[k]?.[0]||"未找到";
+    const cells=rows.map(({n,c,status})=>[n,label(status),warehouse(c?.warehouse)?.name||"",c?.customer||"",customer(c?.customer)?.name||"",c?.reference||"",slotText(slot(bookingForContainer(c?.id)?.slotId))]);
+    if(action==="export")return sheet("柜号查询",["柜号","状态","仓库","客户代码","客户","参考号","当前预约"],cells);
+    if(action==="copy")return copyValue(rows.map(x=>x.n).join("\n"));
+    const missing=all.filter(x=>!x.c).length;
+    el.innerHTML=`<p>输入 ${input.total} · 重复 ${input.duplicates} · 有效 ${all.length} · 找到 ${all.length-missing} · 未找到 ${missing} · 当前 ${rows.length}</p>
+      <div class="toolbar">${["status","warehouse","customer"].map((k,i)=>`<select id="v25-${k}" class="select" aria-label="${["状态","仓库","客户"][i]}" onchange="App.queryBatch('filter')">${options([...new Set(all.map(x=>i?x.c?.[k]:x.status).filter(Boolean))].map(value=>({value,label:i===0?label(value):i===1?warehouse(value).name:value})),filters[i],"全部"+["状态","仓库","客户"][i])}</select>`).join("")}
+      <button class="btn small" onclick="App.queryBatch('export')">导出 XLSX</button><button class="btn small" ${rows.length?"":"disabled"} onclick="App.queryBatch('copy')">复制柜号</button></div>
+      <div class="table-wrap"><table class="data-table"><thead><tr><th>柜号</th><th>状态</th><th>仓库 / 客户</th><th>操作</th></tr></thead><tbody>${rows.map(({n,c,status},i)=>`<tr><td>${esc(n)}</td><td>${label(status)}</td><td>${esc(cells[i][2])} · ${esc(c?.customer)}</td><td>${c?hitActions(c):"—"}</td></tr>`).join("")}</tbody></table></div>`;
   }
   function rememberFailure(id,message){
     if(!id||!session.user||!readableBox(container(id)))return;
@@ -1277,7 +1415,7 @@
     const el=$("#quick-actions");if(!el)return;
     const holds=data.bookings.filter(b=>b.status==="reschedule_pending"&&readableBox(container(b.containerId)));
     const overdue=holds.filter(b=>(reviewWaitingMinutes({createdAt:b.history?.find(h=>h.title==="运营指定新日期")?.time})??0)>=120);
-    el.innerHTML=`<button class="btn small" onclick="App.openLookup()" title="搜索柜号、参考号或预约编号">查柜</button>${hasRole("service")||hasRole("ops")?`<button class="btn small ${overdue.length?"v23-alert":""}" onclick="App.openTodos()">${hasRole("service")?"待办":"临时占用"}${overdue.length?" · 超时 "+overdue.length:""}</button>`:""}`;
+    el.innerHTML=`<button class="btn small" onclick="App.openLookup()" title="搜索货柜、客户或预约" aria-keyshortcuts="Control+k">查柜 <kbd>Ctrl K</kbd></button>${hasRole("service")||hasRole("ops")?`<button class="btn small ${overdue.length?"v23-alert":""}" onclick="App.openTodos()">${hasRole("service")?"待办":"临时占用"}${overdue.length?" · 超时 "+overdue.length:""}</button>`:""}`;
   }
 
   function shiftDay(iso,n){
@@ -1683,7 +1821,12 @@
       a.download=(all?"货柜预约运营报表":parts[0][0])+"_"+q.from+"_"+q.to+".xlsx";a.click();setTimeout(()=>URL.revokeObjectURL(a.href),30000);
     }catch(e){toast("导出失败："+e.message,"error")}
   }
-  Object.assign(window.App,{clearReviewFilters,changeReport,exportReports,openTimers,saveTimers,openMessages,messageTab,readAllMessages,useMessage,hideMessagePop,openSlotCopy,previewCopy,applyCopy,generateDates,downloadBookingErrors,openLookup,lookupBoxes,openTodos,pickRecommendation,openMove,submitMove,decideMove,clearTaskFilters,showOverdueTasks});
+  document.addEventListener("keydown",e=>{
+    if(session.user&&(e.ctrlKey||e.metaKey)&&e.key.toLowerCase()==="k"){
+      e.preventDefault();if($("#modal").classList.contains("is-hidden")&&$("#drawer").classList.contains("is-hidden"))openLookup();
+    }
+  });
+  Object.assign(window.App,{copyValue,openBatchLookup,queryBatch,locateBooking,switchCalendar,showSlot,clearReviewFilters,changeReport,exportReports,openTimers,saveTimers,openMessages,messageTab,readAllMessages,useMessage,hideMessagePop,openSlotCopy,previewCopy,applyCopy,generateDates,downloadBookingErrors,openLookup,lookupBoxes,openTodos,pickRecommendation,openMove,submitMove,decideMove,clearTaskFilters,showOverdueTasks});
   $("#modal").addEventListener("keydown",trapDialogTab);$("#drawer").addEventListener("keydown",trapDialogTab);
   $("#sync-retry").addEventListener("click",retryCloudSync);
   $("#profile-details").addEventListener("click",openProfileDetails);
